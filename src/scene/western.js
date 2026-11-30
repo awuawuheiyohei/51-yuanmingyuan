@@ -9,6 +9,24 @@
  *
  * 各建筑位置来自圆明园管理处官方导览图配准后的实测坐标（sceneData.westBuildings）。
  *
+ * ## 「逐处」构建（2026-11-30）
+ *
+ * 之前的白模体检只覆盖了中式 42 景 —— 西洋楼走的是**另一套模块**
+ * （`src/scene/western-parts/`），现成的 `check-*.mjs` 对它**一条都没生效**
+ * （那些脚本只读 `SCENE_PROGRAM`）。
+ *
+ * 要逐处体检，前提是**每处能独立构建** ⇒ 下面把各处西洋楼做成一张
+ * **登记表** `WEST_SITE_SPECS`：
+ *
+ * - `locate(ctx)` 只从**坐标**推出该处的位置与朝向（不碰几何）
+ *   ⇒ 各处之间**没有构建顺序依赖** ⇒ 可以单独建某一处。
+ * - `build(c, p)` 用该处自己的 builder 往收集器里加几何。
+ *
+ * 两条出口**走同一套代码**：
+ * - `buildWesternEnsemble()` —— 运行时：所有处共用一个收集器 ⇒ 合并后仍是
+ *   16 个材质桶（draw call 不变）。
+ * - `buildWesternSite()` —— 体检用：只建一处，每桶一个 Mesh（可按桶着色）。
+ *
  * @param {object} sceneData
  * @param {Function} heightAt
  * @returns {THREE.Group | null}
@@ -60,44 +78,36 @@ function makeGround(bx, by, bz, brot, heightAt) {
   };
 }
 
-export function buildWesternEnsemble(sceneData, heightAt) {
-  try {
-    return buildWestern(sceneData, heightAt);
-  } catch (err) {
-    console.error(
-      '西洋楼构建失败：' + (err && err.stack ? err.stack.split('\n').join(' <<< ') : err)
-    );
-    throw err;
-  }
-}
+/* ============================================================ 逐处登记表 */
 
-function buildWestern(sceneData, heightAt) {
-  const anchor = sceneData.westAnchor;
-  const list = sceneData.westBuildings || [];
-  if (!anchor || !list.length) return null;
-
-  const group = new THREE.Group();
-  group.name = 'western';
-
-  const byName = new Map(list.map((b) => [b.name, b]));
-  const c = createCollector(makeWesternMaterials());
-
-  /** 调试取景用的机位表：名字 → {x, z, rotY（正面朝向）} */
-  const views = [];
-
+/**
+ * 每处西洋楼的**登记表**。
+ *
+ * ## 为什么是「登记表」而不是一长串 if
+ *
+ * ① **可单独构建**：白模体检要「一处一图」⇒ 必须能只建某一处。
+ *    `locate()` 只读坐标 ⇒ 各处之间无构建顺序依赖。
+ * ② **同一套代码**：运行时（整片合并）与体检（单处不合并）共用同一份
+ *    `build()` ⇒ 体检看到的几何**就是**运行时渲染的几何。
+ *
+ * ⚠ `debugView` 决定该处是否进 `?view=west&b=<名>` 的机位表
+ *   （泽兰堂/转湘帆是中式官式小殿，不进西洋楼机位表）。
+ */
+const WEST_SITE_SPECS = [
   /* ------------------------------------------------------------ 谐奇趣 */
-  const he = byName.get('谐奇趣');
-  const heRot = he ? faceTo(he.x, he.z, anchor.x, anchor.z) : 0;
-  if (he) {
-    views.push({ name: '谐奇趣', x: he.x, z: he.z, rotY: heRot });
-    buildHarmonyHall(c, {
-      x: he.x,
-      y: heightAt(he.x, he.z),
-      z: he.z,
-      rotY: heRot,
-      ground: makeGround(he.x, heightAt(he.x, he.z), he.z, heRot, heightAt),
-    });
-  }
+  {
+    name: '谐奇趣',
+    debugView: true,
+    locate(ctx) {
+      const he = ctx.byName.get('谐奇趣');
+      if (!he) return null;
+      const rotY = ctx.faceTo(he.x, he.z, ctx.anchor.x, ctx.anchor.z);
+      return { x: he.x, y: ctx.heightAt(he.x, he.z), z: he.z, rotY };
+    },
+    build(c, p, ctx) {
+      buildHarmonyHall(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 养雀笼 */
   // 考据：养雀笼是**一座门**（不是一座封闭的楼）——
@@ -109,106 +119,122 @@ function buildWestern(sceneData, heightAt) {
   // 朝向：**牌楼面朝谐奇趣**（中式园林那一侧）⇒ 穿过明间即往东进西洋景区，
   //   与「通往东部西洋各景的入口」一致。局部 +Z = 牌楼面（西），
   //   局部 −Z = 宫门面（东），长边沿南北、通堂沿东西。
-  const yq = byName.get('养雀笼');
-  if (yq) {
-    const yqRot = he ? faceTo(yq.x, yq.z, he.x, he.z) : -Math.PI / 2;
-    views.push({ name: '养雀笼', x: yq.x, z: yq.z, rotY: yqRot });
-    buildYangQueLong(c, {
-      x: yq.x,
-      y: heightAt(yq.x, yq.z),
-      z: yq.z,
-      rotY: yqRot,
-      ground: makeGround(yq.x, heightAt(yq.x, yq.z), yq.z, yqRot, heightAt),
-    });
-  }
+  {
+    name: '养雀笼',
+    debugView: true,
+    locate(ctx) {
+      const yq = ctx.byName.get('养雀笼');
+      if (!yq) return null;
+      const he = ctx.byName.get('谐奇趣');
+      const rotY = he ? ctx.faceTo(yq.x, yq.z, he.x, he.z) : -Math.PI / 2;
+      return { x: yq.x, y: ctx.heightAt(yq.x, yq.z), z: yq.z, rotY };
+    },
+    build(c, p, ctx) {
+      buildYangQueLong(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 方外观 */
-  const fw = byName.get('方外观');
-  if (fw) {
-    const fwRot = faceTo(fw.x, fw.z, anchor.x, anchor.z);
-    views.push({ name: '方外观', x: fw.x, z: fw.z, rotY: fwRot });
-    buildFangWaiGuan(c, {
-      x: fw.x,
-      y: heightAt(fw.x, fw.z),
-      z: fw.z,
-      rotY: fwRot,
-      ground: makeGround(fw.x, heightAt(fw.x, fw.z), fw.z, fwRot, heightAt),
-    });
-  }
+  {
+    name: '方外观',
+    debugView: true,
+    locate(ctx) {
+      const fw = ctx.byName.get('方外观');
+      if (!fw) return null;
+      const rotY = ctx.faceTo(fw.x, fw.z, ctx.anchor.x, ctx.anchor.z);
+      return { x: fw.x, y: ctx.heightAt(fw.x, fw.z), z: fw.z, rotY };
+    },
+    build(c, p, ctx) {
+      buildFangWaiGuan(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 海晏堂 */
-  const hy = byName.get('海晏堂');
-  const hyRot = hy
-    ? faceTo(hy.x, hy.z, fw ? fw.x : anchor.x, fw ? fw.z : anchor.z)
-    : 0;
-  if (hy) {
-    views.push({ name: '海晏堂', x: hy.x, z: hy.z, rotY: hyRot });
-    // 前楼长立面朝西（正门向西），即朝向前一座方外观
-    buildHaiYanTang(c, {
-      x: hy.x,
-      y: heightAt(hy.x, hy.z),
-      z: hy.z,
-      rotY: hyRot,
-      ground: makeGround(hy.x, heightAt(hy.x, hy.z), hy.z, hyRot, heightAt),
-    });
-  }
+  {
+    name: '海晏堂',
+    debugView: true,
+    locate(ctx) {
+      const hy = ctx.byName.get('海晏堂');
+      if (!hy) return null;
+      const fw = ctx.byName.get('方外观');
+      const rotY = ctx.faceTo(hy.x, hy.z, fw ? fw.x : ctx.anchor.x, fw ? fw.z : ctx.anchor.z);
+      return { x: hy.x, y: ctx.heightAt(hy.x, hy.z), z: hy.z, rotY };
+    },
+    build(c, p, ctx) {
+      buildHaiYanTang(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 大水法 */
-  const dw = byName.get('大水法');
-  let dwRot = 0;
-  if (dw) {
-    dwRot = Math.atan2(AXIS.perp.x, AXIS.perp.y);
-    views.push({ name: '大水法', x: dw.x, z: dw.z, rotY: dwRot });
-    buildDaShuiFa(c, {
-      x: dw.x,
-      y: heightAt(dw.x, dw.z),
-      z: dw.z,
-      rotY: dwRot,
-      ground: makeGround(dw.x, heightAt(dw.x, dw.z), dw.z, dwRot, heightAt),
-    });
-  }
+  {
+    name: '大水法',
+    debugView: true,
+    locate(ctx) {
+      const dw = ctx.byName.get('大水法');
+      if (!dw) return null;
+      return {
+        x: dw.x,
+        y: ctx.heightAt(dw.x, dw.z),
+        z: dw.z,
+        rotY: Math.atan2(AXIS.perp.x, AXIS.perp.y),
+      };
+    },
+    build(c, p, ctx) {
+      buildDaShuiFa(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 远瀛观 */
-  const yy = byName.get('远瀛观');
-  if (yy) {
-    const yyRot = faceTo(yy.x, yy.z, anchor.x, anchor.z);
-    views.push({ name: '远瀛观', x: yy.x, z: yy.z, rotY: yyRot });
-    buildYuanYingGuan(c, {
-      x: yy.x,
-      y: heightAt(yy.x, yy.z),
-      z: yy.z,
-      rotY: yyRot,
-      ground: makeGround(yy.x, heightAt(yy.x, yy.z), yy.z, yyRot, heightAt),
-    });
-  }
+  {
+    name: '远瀛观',
+    debugView: true,
+    locate(ctx) {
+      const yy = ctx.byName.get('远瀛观');
+      if (!yy) return null;
+      const rotY = ctx.faceTo(yy.x, yy.z, ctx.anchor.x, ctx.anchor.z);
+      return { x: yy.x, y: ctx.heightAt(yy.x, yy.z), z: yy.z, rotY };
+    },
+    build(c, p, ctx) {
+      buildYuanYingGuan(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 观水法（推定位置） */
-  if (dw) {
-    const gx = dw.x + AXIS.perp.x * GUAN_SHUI_FA_OFFSET;
-    const gz = dw.z + AXIS.perp.y * GUAN_SHUI_FA_OFFSET;
-    views.push({ name: '观水法', x: gx, z: gz, rotY: dwRot + Math.PI });
-    buildGuanShuiFa(c, {
-      x: gx,
-      y: heightAt(gx, gz),
-      z: gz,
-      ground: makeGround(gx, heightAt(gx, gz), gz, dwRot + Math.PI, heightAt),
+  {
+    name: '观水法',
+    debugView: true,
+    locate(ctx) {
+      const dw = ctx.byName.get('大水法');
+      if (!dw) return null;
+      const dwRot = Math.atan2(AXIS.perp.x, AXIS.perp.y);
+      const x = dw.x + AXIS.perp.x * GUAN_SHUI_FA_OFFSET;
+      const z = dw.z + AXIS.perp.y * GUAN_SHUI_FA_OFFSET;
       // 观水法坐南朝北：正面朝 -（景区坐标的南向），故相对大水法再转 180°
-      rotY: dwRot + Math.PI,
-    });
-  }
+      return { x, y: ctx.heightAt(x, z), z, rotY: dwRot + Math.PI };
+    },
+    build(c, p, ctx) {
+      buildGuanShuiFa(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 线法山 */
-  const xf = byName.get('线法山');
-  if (xf) {
-    views.push({ name: '线法山', x: xf.x, z: xf.z, rotY: dwRot });
-    buildXianFaShan(c, {
-      x: xf.x,
-      y: heightAt(xf.x, xf.z),
-      z: xf.z,
-      rotY: dwRot,
-      ground: makeGround(xf.x, heightAt(xf.x, xf.z), xf.z, dwRot, heightAt),
-    });
-  }
+  {
+    name: '线法山',
+    debugView: true,
+    locate(ctx) {
+      const xf = ctx.byName.get('线法山');
+      if (!xf) return null;
+      return {
+        x: xf.x,
+        y: ctx.heightAt(xf.x, xf.z),
+        z: xf.z,
+        rotY: Math.atan2(AXIS.perp.x, AXIS.perp.y),
+      };
+    },
+    build(c, p, ctx) {
+      buildXianFaShan(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
   /* ------------------------------------------------------------ 独立蓄水楼 */
   // 考据：《圆明园志》「蓄水楼五楹，楼北并连，有平台三楹，内为养水池。
@@ -219,68 +245,188 @@ function buildWestern(sceneData, heightAt) {
   //
   // 朝向：rotY = 0（正面朝 +Z 即南）——
   //   「楼**北**并连」说的是楼自身的方位，平台在北侧 ⇒ 楼坐北朝南。
-  const xs = byName.get('蓄水楼');
-  if (xs) {
-    const xsRot = 0;
-    views.push({ name: '蓄水楼', x: xs.x, z: xs.z, rotY: xsRot });
-    buildXuShuiLou(c, {
-      x: xs.x,
-      y: heightAt(xs.x, xs.z),
-      z: xs.z,
-      rotY: xsRot,
-      ground: makeGround(xs.x, heightAt(xs.x, xs.z), xs.z, xsRot, heightAt),
-    });
-  }
+  {
+    name: '蓄水楼',
+    debugView: true,
+    locate(ctx) {
+      const xs = ctx.byName.get('蓄水楼');
+      if (!xs) return null;
+      return { x: xs.x, y: ctx.heightAt(xs.x, xs.z), z: xs.z, rotY: 0 };
+    },
+    build(c, p, ctx) {
+      buildXuShuiLou(c, { ...p, ground: groundFor(p, ctx) });
+    },
+  },
 
-  /* ------------------------------------------------------------ 泽兰堂 / 转湘帆 */
+  /* ------------------------------------------------------------ 泽兰堂 */
   // 考据只把泽兰堂列在长春园"园北"，未给形制 → 按小式官式殿宇处理（推定）
-  const zl = byName.get('泽兰堂');
-  if (zl) {
-    c.setTransform(zl.x, heightAt(zl.x, zl.z), zl.z, faceTo(zl.x, zl.z, anchor.x, anchor.z));
-    buildHall(c, {
-      w: 16,
-      d: 11,
-      platform: { h: 0.9, out: 1.3, steps: true, rail: true },
-      levels: [{ h: 4.6, mian: 3, wall: 'plaster', columnBucket: 'stone', windowH: 2.4 }],
-      roof: {
-        width: 16,
-        depth: 11,
-        eaveY: 5.5,
-        rise: 2.8,
-        type: 'xieshan',
-        overhang: 1.5,
-        tile: 'lv',
-        ridge: 'lv',
-      },
-      wallBucket: 'plaster',
-      trimBucket: 'stone',
-      columnBucket: 'stone',
-    });
-    c.clearTransform();
+  {
+    name: '泽兰堂',
+    debugView: false,
+    locate(ctx) {
+      const zl = ctx.byName.get('泽兰堂');
+      if (!zl) return null;
+      return {
+        x: zl.x,
+        y: ctx.heightAt(zl.x, zl.z),
+        z: zl.z,
+        rotY: ctx.faceTo(zl.x, zl.z, ctx.anchor.x, ctx.anchor.z),
+      };
+    },
+    build(c, p, ctx) {
+      c.setTransform(p.x, p.y, p.z, p.rotY);
+      buildHall(c, {
+        w: 16,
+        d: 11,
+        platform: { h: 0.9, out: 1.3, steps: true, rail: true },
+        levels: [{ h: 4.6, mian: 3, wall: 'plaster', columnBucket: 'stone', windowH: 2.4 }],
+        roof: {
+          width: 16,
+          depth: 11,
+          eaveY: 5.5,
+          rise: 2.8,
+          type: 'xieshan',
+          overhang: 1.5,
+          tile: 'lv',
+          ridge: 'lv',
+        },
+        wallBucket: 'plaster',
+        trimBucket: 'stone',
+        columnBucket: 'stone',
+      });
+      c.clearTransform();
+    },
+  },
+
+  /* ------------------------------------------------------------ 转湘帆 */
+  {
+    name: '转湘帆',
+    debugView: false,
+    locate(ctx) {
+      const zx = ctx.byName.get('转湘帆');
+      if (!zx) return null;
+      const zl = ctx.byName.get('泽兰堂');
+      return {
+        x: zx.x,
+        y: ctx.heightAt(zx.x, zx.z),
+        z: zx.z,
+        rotY: ctx.faceTo(zx.x, zx.z, zl ? zl.x : ctx.anchor.x, zl ? zl.z : ctx.anchor.z),
+      };
+    },
+    build(c, p, ctx) {
+      c.setTransform(p.x, p.y, p.z, p.rotY);
+      buildHall(c, {
+        w: 14,
+        d: 10,
+        platform: { h: 0.9, out: 1.2, steps: true, rail: true },
+        levels: [{ h: 4.3, mian: 3, wall: 'plaster', columnBucket: 'stone', windowH: 2.2 }],
+        roof: {
+          width: 14,
+          depth: 10,
+          eaveY: 5.2,
+          rise: 2.6,
+          type: 'xieshan',
+          overhang: 1.4,
+          tile: 'lv',
+          ridge: 'lv',
+        },
+        wallBucket: 'plaster',
+        trimBucket: 'stone',
+        columnBucket: 'stone',
+      });
+      c.clearTransform();
+    },
+  },
+];
+
+/** 西洋楼各处名（供白模页与自检脚本遍历） */
+export const WEST_SITE_NAMES = WEST_SITE_SPECS.map((s) => s.name);
+
+/** 构造上下文（含坐标表与工具函数） */
+function makeContext(sceneData, heightAt) {
+  const anchor = sceneData.westAnchor;
+  const list = sceneData.westBuildings || [];
+  if (!anchor || !list.length) return null;
+  return {
+    anchor,
+    byName: new Map(list.map((b) => [b.name, b])),
+    heightAt,
+    faceTo,
+  };
+}
+
+/**
+ * 给某处算「局部坐标 → 地面高差」函数。
+ *
+ * ⚠ 景区这一带地形起伏近 2 m，池壁/池水/兽像都得按它落地，
+ *   否则会悬空或被草皮穿帮（见 makeGround 的说明）。
+ */
+function groundFor(p, ctx) {
+  return makeGround(p.x, p.y, p.z, p.rotY, ctx.heightAt);
+}
+
+/* ============================================================ 对外接口 */
+
+export function buildWesternEnsemble(sceneData, heightAt) {
+  try {
+    return buildWestern(sceneData, heightAt);
+  } catch (err) {
+    console.error(
+      '西洋楼构建失败：' + (err && err.stack ? err.stack.split('\n').join(' <<< ') : err)
+    );
+    throw err;
   }
-  const zx = byName.get('转湘帆');
-  if (zx) {
-    c.setTransform(zx.x, heightAt(zx.x, zx.z), zx.z, faceTo(zx.x, zx.z, zl ? zl.x : anchor.x, zl ? zl.z : anchor.z));
-    buildHall(c, {
-      w: 14,
-      d: 10,
-      platform: { h: 0.9, out: 1.2, steps: true, rail: true },
-      levels: [{ h: 4.3, mian: 3, wall: 'plaster', columnBucket: 'stone', windowH: 2.2 }],
-      roof: {
-        width: 14,
-        depth: 10,
-        eaveY: 5.2,
-        rise: 2.6,
-        type: 'xieshan',
-        overhang: 1.4,
-        tile: 'lv',
-        ridge: 'lv',
-      },
-      wallBucket: 'plaster',
-      trimBucket: 'stone',
-      columnBucket: 'stone',
-    });
-    c.clearTransform();
+}
+
+/**
+ * **只建一处西洋楼**（给白模体检 / 构件级自检用）。
+ *
+ * ⚠ 与 `buildWesternEnsemble` 走**同一套** `build()` 代码
+ *   ⇒ 体检看到的就是运行时渲染的。
+ *
+ * @param {string} name 处名（`WEST_SITE_NAMES` 之一）
+ * @returns {THREE.Group | null} 每桶一个 Mesh 的组（**未跨桶合并**）
+ */
+export function buildWesternSite(sceneData, heightAt, name) {
+  const ctx = makeContext(sceneData, heightAt);
+  if (!ctx) return null;
+  const spec = WEST_SITE_SPECS.find((s) => s.name === name);
+  if (!spec) return null;
+  const p = spec.locate(ctx);
+  if (!p) return null;
+
+  const c = createCollector(makeWesternMaterials());
+  spec.build(c, p, ctx);
+  const group = c.build();
+  group.name = `west-${name}`;
+  group.userData.siteName = name;
+  group.userData.ownerName = name;
+  for (const m of group.children) {
+    if (m.isMesh) m.userData.ownerName = name;
+  }
+  return group;
+}
+
+/* ============================================================ 内部构建 */
+
+function buildWestern(sceneData, heightAt) {
+  const ctx = makeContext(sceneData, heightAt);
+  if (!ctx) return null;
+
+  const group = new THREE.Group();
+  group.name = 'western';
+
+  /** 调试取景用的机位表：名字 → {x, z, rotY（正面朝向）} */
+  const views = [];
+
+  // ⚠ 所有处**共用一个收集器** ⇒ 合并后仍是 16 个材质桶（draw call 不变）。
+  const c = createCollector(makeWesternMaterials());
+
+  for (const spec of WEST_SITE_SPECS) {
+    const p = spec.locate(ctx);
+    if (!p) continue;
+    if (spec.debugView) views.push({ name: spec.name, x: p.x, z: p.z, rotY: p.rotY });
+    spec.build(c, p, ctx);
   }
 
   /* ------------------------------------------------------------ 合并 */
@@ -293,7 +439,7 @@ function buildWestern(sceneData, heightAt) {
 
   // 喷泉院里不长树：已在构建期排除（scripts/build-scene.mjs 的 westCourts），
   // 不在运行期改实例矩阵。
-  installWestDebugView(group, anchor, heightAt, views);
+  installWestDebugView(group, ctx.anchor, heightAt, views);
 
   return group;
 }

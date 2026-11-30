@@ -52,6 +52,7 @@
       import * as THREE from 'three';
       import { buildLayout } from '/src/scene/layout.js';
       import { makeHeightSampler } from '/src/scene/terrain.js';
+      import { buildWesternSite, WEST_SITE_NAMES } from '/src/scene/western.js';
 
       const params = new URLSearchParams(location.search);
       const bar = document.getElementById('bar');
@@ -69,6 +70,37 @@
       };
 
       const DEFAULT_COLOR = '#8fa0b4';
+
+      /**
+       * **西洋楼**的材质桶配色（与中式那套分开）。
+       *
+       * ⚠ 西洋楼有**独立的材质体系**（`src/scene/western-parts/materials.js`）：
+       *   桶名是 stone / plaster / rusticated / tile / tilePlain / water / waterJet /
+       *   metal / wood / glass / green / bark / rock / dougong / board / bird …
+       *   ⇒ 中式的 BUILDING_BUCKETS / BUCKET_COLOR 对西洋楼**一条都不生效**。
+       *
+       * 西洋楼是**巴洛克 / 新古典**做法（拱券、柱式、穹顶、叠涩线脚），
+       * 配色要能区分「石构 / 抹灰 / 琉璃瓦 / 素瓦 / 铜活 / 玻璃 / 水 / 植被」。
+       */
+      const WEST_BUCKET_COLOR = {
+        stone: '#cfc9bb',        // 汉白玉 / 条石
+        rusticated: '#e0d9c6',    // 粗琢石皮（凸出墙面的倒角石块）
+        plaster: '#c98f86',      // 粉红抹灰墙
+        tile: '#b58ad8',         // 琉璃瓦（颜色靠顶点色，此处只表"类别"）
+        tilePlain: '#8d9299',     // 素瓦（灰瓦）
+        board: '#7a6a52',        // 望板
+        wood: '#8d5a3b',         // 木作
+        metal: '#c8a85a',        // 铜活
+        glass: '#a9c3cf',        // 玻璃
+        water: '#3f7f93',        // 池面
+        waterJet: '#cfeaf2',     // 水柱 / 水花
+        green: '#6f9152',        // 植被
+        bark: '#6b5a48',         // 树干
+        rock: '#a8ab9f',         // 太湖石
+        dougong: '#e0a030',      // 斗栱
+        bird: '#4f8fbf',         // 孔雀
+        paint: '#4e7fa8',        // 彩画
+      };
 
       /**
        * **建筑本体**的构件桶（用于把铺地/院墙等环境几何剔出白模）。
@@ -104,12 +136,13 @@
       }
 
       /** 桶名 → 颜色（合并后 mesh.userData.bucketKeys 里存的是源桶键） */
-      function colorOf(name) {
+      function colorOf(name, west = false) {
         if (!name) return DEFAULT_COLOR;
-        if (BUCKET_COLOR[name]) return BUCKET_COLOR[name];
+        const map = west ? WEST_BUCKET_COLOR : BUCKET_COLOR;
+        if (map[name]) return map[name];
         // 合并后可能带后缀（材质实例名），取前缀
-        const base = Object.keys(BUCKET_COLOR).find((k) => name.startsWith(k));
-        return base ? BUCKET_COLOR[base] : DEFAULT_COLOR;
+        const base = Object.keys(map).find((k) => name.startsWith(k));
+        return base ? map[base] : DEFAULT_COLOR;
       }
 
       /**
@@ -119,8 +152,19 @@
        * 靠 `userData.bucketKeys`（源桶键集合）取回。
        * ⚠ 一个材质桶可能由多个构件类别合成（如 tile + ridge 共用材质），
        *   取第一个即可 —— 白模只需要大致区分。
+       *
+       * ⚠ **西洋楼模式**：`buildWesternSite` 不做跨桶合并 ⇒
+       *   mesh.name **就是桶名**（stone / plaster / rusticated / tile …），
+       *   比中式那条「前缀猜测」可靠得多 ⇒ 优先用 name。
        */
-      function bucketOf(mesh) {
+      function bucketOf(mesh, west = false) {
+        if (west) {
+          const n = mesh.name || '';
+          if (WEST_BUCKET_COLOR[n]) return n;
+          // 未合并时 name 可能带材质后缀，退回前缀匹配
+          const hit = Object.keys(WEST_BUCKET_COLOR).find((k) => n === k || n.startsWith(k));
+          return hit || n;
+        }
         const keys = mesh.userData?.bucketKeys;
         if (keys && keys.length) return keys[0];
         // 回退：合并后 name = 材质名或 type-color ⇒ 用前缀匹配取桶
@@ -137,31 +181,58 @@
         const sceneData = await res.json();
         const heightAt = makeHeightSampler(sceneData);
 
+        // ⚠ **西洋楼模式**（?west=1）：逐处单独构建。
+        //
+        // 为什么不能沿用整片 'western' 组：
+        //   整片西洋楼最后按材质合并成 16 个桶 ⇒ **一处与另一处的几何混在一起**
+        //   ⇒ 无法「一处一图」地看 ⇒ 无法做构件级体检。
+        //   `buildWesternSite()` 按处单独建（每桶一个 Mesh，未跨处合并）⇒
+        //   每处的构件类别可独立着色，包围盒也只反映该处。
+        const westMode = params.get('west') === '1';
+
         bar.textContent = '构建场景几何…';
         const t0 = performance.now();
-        const layout = buildLayout(sceneData, heightAt);
-        const group = layout.group;
-        group.updateMatrixWorld(true);
-        const buildMs = Math.round(performance.now() - t0);
-
-        // 只留四十景 + 西洋楼建筑（去掉地形/水/树/假山 —— 那是环境层，不是本次体检对象）
-        const keep = new Set(['scenes', 'existing-buildings', 'western']);
-        const roots = [];
-        group.traverse((o) => {
-          if (o.parent === group && keep.has(o.name)) roots.push(o);
-        });
-
-        // 逐景收集：scenes 组下每个子 group 名为 `scene-<景名>`
         const clusters = [];
-        const scenesGroup = group.getObjectByName('scenes');
-        if (scenesGroup) {
-          for (const c of scenesGroup.children) {
-            const name = c.name.replace(/^scene-/, '');
-            clusters.push({ name, obj: c });
+        let buildMs = 0;
+
+        if (westMode) {
+          // 逐处建：每处一个 cluster
+          const names = (params.get('names') || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const targets = names.length ? names : WEST_SITE_NAMES;
+          for (const nm of targets) {
+            const g = buildWesternSite(sceneData, heightAt, nm);
+            if (!g) continue;
+            g.updateMatrixWorld(true);
+            clusters.push({ name: nm, obj: g, west: true });
           }
+          buildMs = Math.round(performance.now() - t0);
+        } else {
+          const layout = buildLayout(sceneData, heightAt);
+          const group = layout.group;
+          group.updateMatrixWorld(true);
+          buildMs = Math.round(performance.now() - t0);
+
+          // 只留四十景 + 西洋楼建筑（去掉地形/水/树/假山 —— 那是环境层，不是本次体检对象）
+          const keep = new Set(['scenes', 'existing-buildings', 'western']);
+          const roots = [];
+          group.traverse((o) => {
+            if (o.parent === group && keep.has(o.name)) roots.push(o);
+          });
+
+          // 逐景收集：scenes 组下每个子 group 名为 `scene-<景名>`
+          const scenesGroup = group.getObjectByName('scenes');
+          if (scenesGroup) {
+            for (const c of scenesGroup.children) {
+              const name = c.name.replace(/^scene-/, '');
+              clusters.push({ name, obj: c });
+            }
+          }
+          const westGroup = group.getObjectByName('western');
+          if (westGroup) clusters.push({ name: '西洋楼', obj: westGroup });
         }
-        const westGroup = group.getObjectByName('western');
-        if (westGroup) clusters.push({ name: '西洋楼', obj: westGroup });
 
         bar.textContent = `构建 ${buildMs}ms · ${clusters.length} 景`;
 
@@ -203,9 +274,13 @@
 
           // 只取**建筑本体**的 mesh（剔除铺地/院墙/收边石）
           // ⇒ 包围盒只反映殿宇，俯视图才看得清
+          //
+          // ⚠ 西洋楼模式：每处单独构建，桶本身就是建筑本体
+          //   （无铺地/院墙混入）⇒ 全部保留。
           const buildingMeshes = [];
           cl.obj.traverse((o) => {
-            if (o.isMesh && o.geometry && isBuildingMesh(o)) buildingMeshes.push(o);
+            if (o.isMesh && o.geometry && (cl.west || isBuildingMesh(o)))
+              buildingMeshes.push(o);
           });
           if (!buildingMeshes.length) continue;
 
@@ -252,7 +327,7 @@
             wrap.appendChild(cv);
             wrap.appendChild(lab);
             row.appendChild(wrap);
-            renderView(cv, buildingMeshes, v.key, bbox, center, size);
+            renderView(cv, buildingMeshes, v.key, bbox, center, size, cl.west);
           }
         }
 
@@ -263,7 +338,7 @@
       }
 
       /** 单个正交视图渲染 */
-      function renderView(canvas, buildingMeshes, viewKey, bbox, center, size) {
+      function renderView(canvas, buildingMeshes, viewKey, bbox, center, size, west = false) {
         const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
         renderer.setPixelRatio(1);
         renderer.setSize(canvas.width, canvas.height, false);
@@ -294,7 +369,7 @@
         const holder = buildingMeshes.__holder;
         holder.traverse((o) => {
           if (!o.isMesh) return;
-          const key = colorOf(bucketOf(o));
+          const key = colorOf(bucketOf(o, west), west);
           if (!matCache.has(key)) {
             matCache.set(
               key,

@@ -100,6 +100,28 @@ const CORRIDOR = {
   board: 0.075, // 望板厚（瓦面到望板底的距离）
   rafterR: 0.055, // 椽头半径（清式官式为圆椽）
   gualuo: 0.34, // 挂落高
+  /**
+   * **共线点简化阈值**（度）。
+   *
+   * ⚠ 为什么要有它（2026-11-30 构件级体检抓到）：
+   *   构建期为了切线判定，把 OSM 路径**按 3m 加密**了一遍
+   *   （`build-scene.mjs → densify(line, 3)`），
+   *   这些加密点**不是结构折点**，只是判定用的采样点。
+   *   可 `resamplePath` 把**所有**折点都当成"要立柱的地方"，
+   *   于是 1.8m 的步架网格与 3m 的加密点**两套节奏叠加**
+   *   ⇒ 全园 **2344 对柱子几乎重叠**（最近的一对只差 **5 mm**）。
+   *   ⇒ 先把共线点去掉（恢复出真正的拐点），再立柱。
+   */
+  simplifyTolDeg: 1.0,
+  /**
+   * **柱位最小间距**（m）—— 半个步架。
+   *
+   * 折点（真拐点）优先保留；与折点太近的网格点丢掉。
+   * ⇒ 保证任何两根柱子都不会叠在一起（重叠的柱面会 z-fighting，远看是"胖柱"）。
+   */
+  minBaySep: 0.9,
+  /** 美人靠**坐凳腿**的间距（m）：清式短柱间距约 1.2m */
+  legStep: 1.2,
 };
 
 /* 竖向分层（相对地坪面 F = 地面 + floorH）
@@ -278,12 +300,69 @@ function filletPath(pts, radius) {
 }
 
 /**
+ * 去掉**共线**的中间点（转角小于 `tolDeg`）。
+ *
+ * ⚠ 为什么需要（2026-11-30 构件级体检）：
+ *   构建期把 OSM 路径**按 3m 加密**过一遍（`build-scene.mjs → densify`），
+ *   那些加密点是**切线判定用的采样点**，不是结构折点。
+ *   若把它们当折点，柱位重采样时「1.8m 步架网格 + 3m 加密点」两套节奏叠加
+ *   ⇒ 全园 **2344 对柱子几乎重叠**（最近的一对只差 5mm）。
+ *
+ * 判定用**贪心**（与上一个"保留下来的点"比），
+ * 这样一段长直线上不会因为微小漂移而逐点累积成假折点。
+ *
+ * @param {Array<[number,number]>} pts
+ * @param {number} tolDeg 转角阈值（度）
+ */
+function simplifyPath(pts, tolDeg = 1) {
+  if (pts.length < 3) return pts.slice();
+  const keep = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = keep[keep.length - 1];
+    const b = pts[i];
+    const c = pts[i + 1];
+    const v1x = b[0] - a[0];
+    const v1z = b[1] - a[1];
+    const v2x = c[0] - b[0];
+    const v2z = c[1] - b[1];
+    const l1 = Math.hypot(v1x, v1z);
+    const l2 = Math.hypot(v2x, v2z);
+    if (l1 < 1e-6 || l2 < 1e-6) {
+      keep.push(b);
+      continue;
+    }
+    const cosT = Math.max(-1, Math.min(1, (v1x * v2x + v1z * v2z) / (l1 * l2)));
+    const ang = (Math.acos(cosT) * 180) / Math.PI;
+    if (ang >= tolDeg) keep.push(b);
+  }
+  keep.push(pts[pts.length - 1]);
+  return keep;
+}
+
+/**
  * 沿折线按固定步距重采样；**保留所有折点**，
  * 保证转角处不被拉直（否则屋面会在弯道内侧豁开）。
+ *
+ * @param poly  折线点 [{x,z}]
+ * @param step  网格步距（m）
+ * @param minSep **站点最小间距**（m）。>0 时：
+ *   - 与折点太近的**网格点**丢掉（折点优先）；
+ *   - 合并后再做一次最小间距过滤 ⇒ 不会出现两个几乎重叠的站点。
  */
-function resamplePath(poly, step) {
-  const out = [];
+function resamplePath(poly, step, minSep = 0) {
+  // ---- 折点（带弧长）----
+  const polyPts = [];
   let s = 0;
+  for (let i = 0; i < poly.length; i++) {
+    polyPts.push({ x: poly[i].x, z: poly[i].z, s, poly: true });
+    if (i < poly.length - 1) {
+      s += Math.hypot(poly[i + 1].x - poly[i].x, poly[i + 1].z - poly[i].z);
+    }
+  }
+
+  // ---- 网格点 ----
+  const gridPts = [];
+  s = 0;
   let nextS = 0;
   for (let i = 0; i < poly.length - 1; i++) {
     const a = poly[i];
@@ -294,13 +373,40 @@ function resamplePath(poly, step) {
     const dz = (b.z - a.z) / L;
     while (nextS < s + L - 1e-6) {
       const t = nextS - s;
-      out.push({ x: a.x + dx * t, z: a.z + dz * t, s: nextS });
+      gridPts.push({ x: a.x + dx * t, z: a.z + dz * t, s: nextS, poly: false });
       nextS += step;
     }
     s += L;
-    out.push({ x: b.x, z: b.z, s });
   }
-  return out;
+
+  // 按弧长合并
+  const all = polyPts.concat(gridPts).sort((a, b) => a.s - b.s);
+  if (!(minSep > 0)) {
+    return all.map((p) => ({ x: p.x, z: p.z, s: p.s }));
+  }
+
+  // 最小间距过滤：**折点优先**（网格点给折点让位）
+  const out = [];
+  for (const p of all) {
+    const last = out[out.length - 1];
+    if (!last) {
+      out.push(p);
+      continue;
+    }
+    const d = Math.hypot(p.x - last.x, p.z - last.z);
+    if (d >= minSep) {
+      out.push(p);
+      continue;
+    }
+    // 太近：若是折点而上一个是网格点 ⇒ 把网格点换成折点
+    if (p.poly && !last.poly) {
+      const prev = out[out.length - 2];
+      const dPrev = prev ? Math.hypot(p.x - prev.x, p.z - prev.z) : Infinity;
+      if (dPrev >= minSep) out[out.length - 1] = p;
+    }
+    // 否则丢弃
+  }
+  return out.map((p) => ({ x: p.x, z: p.z, s: p.s }));
 }
 
 /** 给路径点补上切向、左法线与地面高 */
@@ -1295,6 +1401,46 @@ function buildMeiRenKao(path, side, spacing) {
   return { seat, xun, arm: armGeo, bars };
 }
 
+/**
+ * 美人靠的**坐凳腿（短柱）**。
+ *
+ * ⚠⚠ 2026-11-30 构件级体检抓到的硬伤：
+ *   原来的 `buildMeiRenKao` 只做了「座面 + 寻杖 + 扶手 + 靠背棂条」，
+ *   座面是一条 7cm 厚的板，**下沿离廊台面 35cm，下面什么都没有**
+ *   ⇒ 整条美人靠**半空悬着**（渲染实测：凳下能看见草地穿过去）。
+ *   清式美人靠（吴王靠）的做法是：靠背立柱与**坐凳短柱**从地坪立上来，
+ *   座面搁在短柱上。
+ *
+ * 做法：沿廊每隔 `spacing` 立一对短柱（前/后各一根），
+ * 从廊台面（h=0）立到座面下沿（h=seatH-0.07）。
+ *
+ * @param path   带 y 的路径（调用方已加 floorH ⇒ h=0 就是廊台面）
+ * @param side   靠哪一侧（美人靠只在一侧）
+ */
+function buildMeiRenKaoLegs(path, side, spacing) {
+  const sgn = side;
+  const legH = 0.42 - 0.07; // 座面下沿
+  const us = [0.8 + 0.05, INNER_U - 0.05];
+  const legs = [];
+  let acc = 0;
+  let nextS = 0;
+  for (let i = 0; i < path.length; i++) {
+    const q = path[i];
+    if (i > 0) acc += Math.hypot(q.x - path[i - 1].x, q.z - path[i - 1].z);
+    if (acc < nextS) continue;
+    nextS += spacing;
+    for (const u of us) {
+      const g = new THREE.BoxGeometry(0.09, legH, 0.09);
+      g.translate(q.x + q.nx * sgn * u, q.y + legH / 2, q.z + q.nz * sgn * u);
+      legs.push(g);
+    }
+  }
+  if (!legs.length) return null;
+  const merged = mergeGeometries(legs, false);
+  for (const g of legs) g.dispose();
+  return merged;
+}
+
 /* ==================================================================
  * 廊子总装
  * ================================================================== */
@@ -1339,13 +1485,18 @@ function pickMeiRenSide(path, sceneData) {
 function buildOneCorridor(line, heightAt, buckets, level, sceneData) {
   const raw = dedupe(line);
   if (raw.length < 2) return;
-  const poly = filletPath(raw, CORRIDOR.fillet);
+  // ⚠ 去掉共线的中间点：构建期的 3m 加密点不是结构折点，
+  //   混进柱位重采样会让 1.8m 步架网格与加密点两套节奏叠加
+  //   ⇒ 全园 2344 对柱子几乎重叠（最近一对只差 5mm）。
+  const poly = filletPath(simplifyPath(raw, CORRIDOR.simplifyTolDeg), CORRIDOR.fillet);
 
   const floorPath = withFrames(resamplePath(poly, STEP.floor), heightAt);
-  const bayPath = withFrames(resamplePath(poly, STEP.bay), heightAt);
+  // 柱位：最小间距过滤（折点优先）⇒ 不会出现两根几乎重叠的柱子
+  const bayPath = withFrames(resamplePath(poly, STEP.bay, CORRIDOR.minBaySep), heightAt);
   const beamPath = withFrames(resamplePath(poly, STEP.beam), heightAt);
   const roofPath = withFrames(resamplePath(poly, STEP.roof), heightAt);
-  const finePath = withFrames(resamplePath(poly, STEP.fine), heightAt);
+  // 细部（瓦当滴水带 / 椽头）也要最小间距，否则拐角处椽头会挤成一团
+  const finePath = withFrames(resamplePath(poly, STEP.fine, CORRIDOR.minBaySep / 2), heightAt);
   if (bayPath.length < 2) return;
 
   /* ---- 地坪：垫层 + 条石 ---- */
@@ -1405,6 +1556,13 @@ function buildOneCorridor(line, heightAt, buckets, level, sceneData) {
   if (mr) {
     buckets.wood.push(mr.seat, mr.xun, mr.arm);
     if (mr.bars) buckets.wood.push(mr.bars);
+    // ⚠ 座面下的**短柱**：没有它，美人靠整条悬在半空（凳下能看见草地）。
+    const mrLegs = buildMeiRenKaoLegs(
+      beamPath.map((q) => ({ ...q, y: q.y + CORRIDOR.floorH })),
+      side,
+      CORRIDOR.legStep
+    );
+    if (mrLegs) buckets.wood.push(mrLegs);
   }
 }
 
@@ -1468,6 +1626,38 @@ export function buildCorridors(sceneData, heightAt) {
   cached = { sceneData, heightAt, group };
   return group;
 }
+
+/* ==================================================================
+ * 自检用的路径骨架（**只读**，不产生任何几何）
+ * ================================================================== */
+
+/**
+ * 导出一条游廊的**路径骨架**。
+ *
+ * ⚠⚠ 必须与 `buildOneCorridor` 用**同一套**重采样 ——
+ *   自检脚本自己另写一套重采样，就是上一轮「手搓 spec 与真实布局不同源」
+ *   的同一个坑（AGENTS.md §4.1.5）：检出来的不是真问题。
+ *
+ * @param {Array<[number,number]>} line 原始折线
+ * @param {(x:number,z:number)=>number} heightAt 地面高程采样
+ */
+export function corridorSkeleton(line, heightAt) {
+  const raw = dedupe(line);
+  const poly = filletPath(simplifyPath(raw, CORRIDOR.simplifyTolDeg), CORRIDOR.fillet);
+  const mk = (step, minSep = 0) => withFrames(resamplePath(poly, step, minSep), heightAt);
+  return {
+    raw,
+    poly,
+    floorPath: mk(STEP.floor),
+    bayPath: mk(STEP.bay, CORRIDOR.minBaySep),
+    beamPath: mk(STEP.beam),
+    roofPath: mk(STEP.roof),
+    finePath: mk(STEP.fine, CORRIDOR.minBaySep / 2),
+  };
+}
+
+/** 尺寸常量（自检脚本要引用同一套数值） */
+export { CORRIDOR, LV, STEP };
 
 /**
  * 只生成一条游廊（独立 Group）—— 供调试与复用。

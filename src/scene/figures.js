@@ -80,6 +80,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { SCENE_PROGRAM } from './scenes-program.js';
 import { defaultForm } from './buildings/index.js';
+import { deriveDimensions, separateFootprints } from './buildings/modular.js';
 
 /* ================================================================== *
  * 一、实测尺度常量
@@ -1771,11 +1772,43 @@ function makeWaterTest(sceneData, heightAt) {
 }
 
 /**
+ * 配殿占地分离用的出檐余量（米）。
+ *
+ * ⚠ 必须与 `layout.js → OVERHANG_PAD` **完全一致**（现值 1.6）：
+ *   配殿的最终位置由 `modular.js → separateFootprints` 决定，
+ *   而 `layout.js` 用的分离间距就是这个值 ⇒ 两边不一致，
+ *   判出来的"配殿占地"会与实际摆出来的配殿**错位**。
+ *
+ * ⚠ 为什么不直接 `import { OVERHANG_PAD } from './layout.js'`：
+ *   layout.js 会把 western.js / materials.js 整条链拖进来，
+ *   而 `scripts/check-figures.mjs` 是**不带 DOM 桩**直接 import figures.js 的
+ *   ⇒ 那样会当场炸掉已有自检。
+ *   ⇒ 这里显式同步，并由 `scripts/check-figures-placement.mjs`
+ *     **实际 import layout.js 对比**（两边漂移 ⇒ 自检失败）。
+ */
+const OVERHANG_PAD = 1.6;
+
+/**
  * 障碍物：OSM 现状建筑 + 四十景主/配建筑 + 西洋楼 + 假山
  *
- * 四十景的台基与踏跺比建筑体本身大（须弥座外挑 1.25m×2，
- * 踏跺再往南伸约 3.3m），人若站在台基里会被"埋进地里"，
- * 所以主/配建筑的南侧留得比北侧宽。
+ * ⚠⚠ **四十景必须用"真实推导尺寸"，不能用 `mian * 3.6` 这种手填公式。**
+ *
+ *   原来的公式（`mian*3.6/2 + 3.2`）比真实殿身**小 3~5m**：
+ *     · 九洲清晏：真实面阔 **38.98m**（斗口制推导），公式只算出 31.6m；
+ *     · 鸿慈永祜：真实 **48.19m**，公式只算出 38.8m。
+ *   ⇒ 人被判成"不在建筑里"，实际却站在**须弥座台基里面**：
+ *     实测鸿慈永祜前庭的官员**整个人陷到肩**（该景台基高 1.73m）。
+ *
+ * ## 基准取法（铁律 ③）：判据的基准必须取该构件**真正依附的那个东西**
+ *   · 主/配殿 ⇒ **台基外轮廓**：须弥座外挑 1.25m（structure.js 的
+ *     `buildXumizuo(width, depth, platformH, 1.25)`）/ 素台基外挑 0.95m
+ *     （`width + 1.9`）/ 无台基 0；
+ *   · 踏跺（台阶）⇒ 从 `depth/2 + 0.95` 起再向南伸 1.6m 踏面
+ *     ⇒ 南缘到 `depth/2 + 2.55`（structure.js：`steps.translate(0,0,depth/2+0.95)`）；
+ *   · 现状建筑 ⇒ OSM 轮廓包围盒 + 1m。
+ *
+ * 配殿的位置必须走**和 layout.js 同一份** `separateFootprints`
+ * （`modular.js`），否则判出来的占地与实际摆出来的对不上。
  */
 function makeObstacles(sceneData) {
   const boxes = [];
@@ -1802,21 +1835,65 @@ function makeObstacles(sceneData) {
   for (const s of sceneData.scenes || []) {
     const p = SCENE_PROGRAM[s.name];
     if (!p) continue;
-    // 主建筑（须弥座外挑 2.5m，踏跺再往南 3.4m）
-    const mw = (p.main.mian * 3.6) / 2 + 3.2;
-    const mdN = (p.main.jin * 3.3) / 2 + 3.0;
-    const mdS = (p.main.jin * 3.3) / 2 + 4.2;
-    pushBox(s.x, s.z, mw, mdN, mdS);
-    // 配建筑（素台基外挑 0.95m，踏跺往南 3.3m）
+
+    /* ---- 主殿：真实台基 + 踏跺 ---- */
+    const D = deriveDimensions({
+      mian: p.main.mian,
+      jin: p.main.jin,
+      rank: p.rank,
+      platform: p.main.platform,
+      roof: p.main.roof,
+    });
+    const main = solidOf(D.width, D.depth, D.platformH, p.main.platform);
+    pushBox(s.x, s.z, main.hw, main.hd, main.hd);
+    // 踏跺向南再伸（只有有台基才有台阶）
+    if (main.stepsS > main.hd) {
+      boxes.push({
+        x0: s.x - main.hw, x1: s.x + main.hw,
+        z0: s.z + main.hd, z1: s.z + main.stepsS,
+      });
+    }
+
+    /* ---- 配殿：位置走 layout.js 的同一份分离算法 ---- */
+    const auxSpecs = [];
     for (const a of p.aux || []) {
       const af = defaultForm(a.rank);
       const mian = a.mian ?? af.mian;
       const jin = a.jin ?? af.jin;
-      const w = (mian * (a.rank === 'pavilion' ? 3.0 : 3.5)) / 2 + 1.9;
-      const dN = (jin * 3.2) / 2 + 1.9;
-      const dS = (jin * 3.2) / 2 + 3.6;
-      pushBox(s.x + a.x, s.z + a.z, w, dN, dS);
+      const AD = deriveDimensions({
+        mian,
+        jin,
+        rank: a.rank,
+        platform: a.rank === 'pavilion' ? 'none' : 'simple',
+        roof: af.roof,
+      });
+      auxSpecs.push({ a, AD });
     }
+    if (!auxSpecs.length) continue;
+    const fps = [
+      { x: 0, z: 0, hw: D.width / 2 + OVERHANG_PAD, hd: D.depth / 2 + OVERHANG_PAD },
+      ...auxSpecs.map((s2) => ({
+        x: s2.a.x,
+        z: s2.a.z,
+        hw: s2.AD.width / 2 + OVERHANG_PAD,
+        hd: s2.AD.depth / 2 + OVERHANG_PAD,
+      })),
+    ];
+    const separated = separateFootprints(fps, OVERHANG_PAD);
+    auxSpecs.forEach((s2, i) => {
+      const { x: ax, z: az } = separated[i + 1];
+      const af = defaultForm(s2.a.rank);
+      const plat = s2.a.rank === 'pavilion' ? 'none' : 'simple';
+      const sol = solidOf(s2.AD.width, s2.AD.depth, s2.AD.platformH, plat);
+      pushBox(s.x + ax, s.z + az, sol.hw, sol.hd, sol.hd);
+      if (sol.stepsS > sol.hd) {
+        boxes.push({
+          x0: s.x + ax - sol.hw, x1: s.x + ax + sol.hw,
+          z0: s.z + az + sol.hd, z1: s.z + az + sol.stepsS,
+        });
+      }
+      void af;
+    });
   }
 
   for (const w of sceneData.westBuildings || []) {
@@ -1830,6 +1907,24 @@ function makeObstacles(sceneData) {
   return { boxes, circles };
 }
 
+/**
+ * 一座建筑的**实体占地**（台基 + 踏跺），单位：米。
+ * @param {number} width  面阔
+ * @param {number} depth  进深
+ * @param {number} platformH 台基高
+ * @param {string} platform 台基做法 'xumizuo' | 'simple' | 'none'
+ */
+function solidOf(width, depth, platformH, platform) {
+  const has = platform !== 'none' && platformH > 0.05;
+  // 外挑：须弥座 1.25m（structure.js）/ 素台基 0.95m（width+1.9）/ 无 0
+  const out = !has ? 0 : platform === 'xumizuo' ? 1.25 : 0.95;
+  const hw = width / 2 + out;
+  const hd = depth / 2 + out;
+  // 踏跺：起点 depth/2 + 0.95，踏面 1.6m ⇒ 南缘 depth/2 + 2.55
+  const stepsS = has ? depth / 2 + 2.55 : 0;
+  return { hw, hd, stepsS };
+}
+
 function inObstacle(ob, x, z) {
   for (const b of ob.boxes) {
     if (x >= b.x0 && x <= b.x1 && z >= b.z0 && z <= b.z1) return true;
@@ -1840,6 +1935,21 @@ function inObstacle(ob, x, z) {
   }
   return false;
 }
+
+/**
+ * 游廊地坪比地面高多少（米）。
+ *
+ * ⚠⚠ **必须与 `corridor.js → CORRIDOR.floorH` 一致**。
+ *   廊子的地坪是 `heightAt + CORRIDOR.floorH`，而 `CORRIDOR.floorH` 现值 **0.45**
+ *   （廊台基抬起来 0.45m，游廊才"架"在水面上，而不是柱脚直接插在草里）。
+ *   本文件原来写的是 **+0.16** ⇒ 廊下的游人**整体陷进地坪 0.29m**，
+ *   近景一眼就看见袍摆被石面切断（见 `docs/HANDOFF-figures-placement.md`）。
+ *
+ * ⚠ `corridor.js` 没有导出该常量（且本轮不改那个文件）⇒ 此处显式同步，
+ *   并由 `scripts/check-figures-placement.mjs` **实测廊地坪几何**做交叉校验：
+ *   两边一旦漂移，自检立刻失败。
+ */
+export const CORRIDOR_FLOOR_H = 0.45;
 
 /** 游廊柱位（与 corridor.js 同一套重采样，人在廊下时踩在廊地坪上） */
 function makeCorridorStations(sceneData, heightAt) {
@@ -1874,7 +1984,7 @@ function makeCorridorStations(sceneData, heightAt) {
       dz /= len;
       stations.push({
         x, z,
-        y: (heightAt(x, z) ?? 0) + 0.16, // 廊地坪比地面高 0.16m
+        y: (heightAt(x, z) ?? 0) + CORRIDOR_FLOOR_H, // 廊地坪比地面高 CORRIDOR_FLOOR_H
         yaw: Math.atan2(dx, dz),
         nx: -dz,
         nz: dx,
@@ -1952,6 +2062,39 @@ class Occupancy {
 /* ================================================================== *
  * 十、路径采样
  * ================================================================== */
+
+/**
+ * 行进方向（路径切向）：yaw 的定义是 `atan2(dx, dz)` ⇒ 方向 = (sin, cos)。
+ *
+ * ⚠⚠ **侧向不是 `(-sin, cos)`**。
+ *   原来摆位时到处用 `nx = -Math.sin(yaw); nz = Math.cos(yaw)` 当"侧向"，
+ *   但那是行进方向**关于 Z 轴的镜像**（不是垂直方向）：
+ *     · yaw=0（路径朝 +Z）时它等于行进方向本身 ⇒ "侧向偏移"变成了沿路前后挪；
+ *     · yaw=90°（路径朝 +X）时它等于行进方向的反向 ⇒ 同样是前后挪；
+ *     · yaw=45° 时才碰巧与行进方向垂直 ⇒ 只有斜向路径"看起来对"。
+ *   ⇒ 路径上的游人、拴着的马、载货车全被甩到**路的前后**而不是路的两侧；
+ *     轿的"前后轿夫"也被摆到了错误的角度 ⇒ **轿夫根本没站在轿杠两端**。
+ *
+ * 真正的侧向 = 行进方向**逆时针转 90°** = (-cos, sin)。
+ */
+function dirOf(yaw) {
+  return { x: Math.sin(yaw), z: Math.cos(yaw) };
+}
+/** 真正的侧向（行进方向逆时针 90°） */
+function sideOf(yaw) {
+  return { x: -Math.cos(yaw), z: Math.sin(yaw) };
+}
+
+/**
+ * 朝向目标点的 yaw（人物局部 +Z 即正面）。
+ *
+ * ⚠ 原来前庭的游人/官员/执事的朝向是 `rnd() * Math.PI * 2` —— **完全随机**，
+ *   于是站在殿前的人有一半**背对殿宇**，近景一眼就穿帮。
+ *   ⇒ 改成"面向所在景的主殿"（带一点随机偏摆，免得整排人像检阅方阵）。
+ */
+function faceToward(tx, tz, x, z, jitter = 0) {
+  return Math.atan2(tx - x, tz - z) + jitter;
+}
 
 function makePathSampler(line) {
   const segs = [];
@@ -2050,9 +2193,18 @@ export function buildFigures(sceneData, heightAt) {
     guard: 0, horse: 0, sedan: 0, cart: 0, boat: 0,
     onCorridor: 0,
   };
-  // 摆放台账：父级可用 group.userData.figures 自查位置
+  /**
+   * 摆放台账：父级可用 group.userData.figures 自查位置，
+   * 离线自检脚本（`scripts/check-figures-placement.mjs`）也读它做**位置/姿态级**校验。
+   *
+   * ⚠ `yaw` 必须一起记：位置对不对与**朝向**对不对是两件事，
+   *   少了 yaw 就查不出"殿前的人背对殿宇""轿夫不朝行进方向"。
+   * ⚠ `extra` 放该类构件特有的锚点（如轿夫的**手位**），
+   *   用来判"手有没有真的握在轿杠上"这类**依附关系**。
+   */
   const records = [];
-  const rec = (kind, x, z, y, r) => records.push({ kind, x, z, y, r });
+  const rec = (kind, x, z, y, r, yaw, extra) =>
+    records.push({ kind, x, z, y, r, yaw, ...(extra || {}) });
 
   /* ---- 可用路径 ---- */
   const WALK_KINDS = new Set(['footway', 'path', 'pedestrian']);
@@ -2126,19 +2278,30 @@ export function buildFigures(sceneData, heightAt) {
       const pt = p.sampler.at(s);
       if (!pt) continue;
       // 侧向偏移：人不会齐刷刷站在路中线上
+      // ⚠ 侧向必须是行进方向的**垂线**（`sideOf`），
+      //   原来用 `(-sin, cos)`（行进方向的镜像）⇒ 偏移其实沿着路的前后，
+      //   于是游人全被甩到路的前后而不是两侧（斜向路径才碰巧对）。
       const off = (rnd() - 0.5) * 2.6;
-      const nx = -Math.sin(pt.yaw);
-      const nz = Math.cos(pt.yaw);
-      let x = pt.x + nx * off;
-      let z = pt.z + nz * off;
+      const side = sideOf(pt.yaw);
+      let x = pt.x + side.x * off;
+      let z = pt.z + side.z * off;
       let groundY = H(x, z);
 
       // 廊下的人踩在廊地坪上
+      //
+      // ⚠⚠ **台账必须记「实际有没有吸附到廊上」，不能记 `st != null`**：
+      //   `st` 只是「3 m 内有廊柱位」，真正吸附只有 85% 的概率；
+      //   剩下 15% 的人**留在原地**、脚踩地面
+      //   ⇒ 若台账按 `st != null` 标成"在廊上"，
+      //      离线自检就会按「廊地坪 = 地面 + 0.45」当基准
+      //      ⇒ 把这 15% 的人全判成「陷进地里 0.45 m」⇒ **误报**。
       const st = snapCorridor(x, z);
+      let onCorridor = false;
       if (st && rnd() < 0.85) {
         x = st.x;
         z = st.z;
         groundY = st.y;
+        onCorridor = true;
         stats.onCorridor++;
       }
 
@@ -2148,9 +2311,11 @@ export function buildFigures(sceneData, heightAt) {
       occ.take(x, z, 0.55);
 
       const female = rnd() < 0.26;
+      // 游人**顺着路走**（沿行进方向 + 一点随机偏摆）
+      const yaw = pt.yaw + (rnd() - 0.5) * 0.8;
       const M = new THREE.Matrix4().compose(
         new THREE.Vector3(x, groundY, z),
-        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, pt.yaw + (rnd() - 0.5) * 0.8, 0)),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
         new THREE.Vector3(1, 1, 1)
       );
       if (female) {
@@ -2172,7 +2337,7 @@ export function buildFigures(sceneData, heightAt) {
       }
       placed++;
       stats.commoner++;
-      rec('commoner', x, z, groundY, 0.55);
+      rec('commoner', x, z, groundY, 0.55, yaw, { onCorridor });
     }
   }
 
@@ -2195,9 +2360,11 @@ export function buildFigures(sceneData, heightAt) {
       for (const [fx, fz] of forecourt) {
         if (!usable(fx, fz, 0.55)) continue;
         occ.take(fx, fz, 0.55);
+        // ⚠ 朝向：**面向本景主殿**（原来完全随机 ⇒ 一半人背对殿宇）
+        const yaw = faceToward(s.x, s.z, fx, fz, (rnd() - 0.5) * 0.7);
         const M = new THREE.Matrix4().compose(
           new THREE.Vector3(fx, H(fx, fz), fz),
-          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rnd() * Math.PI * 2, 0)),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
           new THREE.Vector3(1, 1, 1)
         );
         if (rnd() < 0.3) {
@@ -2214,7 +2381,7 @@ export function buildFigures(sceneData, heightAt) {
           });
         }
         stats.commoner++;
-        rec('commoner', fx, fz, H(fx, fz), 0.55);
+        rec('commoner', fx, fz, H(fx, fz), 0.55, yaw);
         break;
       }
     }
@@ -2223,9 +2390,11 @@ export function buildFigures(sceneData, heightAt) {
     for (const [fx, fz] of forecourt) {
       if (!usable(fx, fz, 0.7)) continue;
       occ.take(fx, fz, 0.7);
+      // 货郎也面向本景主殿（挑担待客），原来同样是完全随机朝向
+      const yaw = faceToward(s.x, s.z, fx, fz, (rnd() - 0.5) * 0.7);
       const M = new THREE.Matrix4().compose(
         new THREE.Vector3(fx, H(fx, fz), fz),
-        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rnd() * Math.PI * 2, 0)),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
         new THREE.Vector3(1, 1, 1)
       );
       const g = addPerson(bin, M, {
@@ -2242,7 +2411,7 @@ export function buildFigures(sceneData, heightAt) {
       });
       addPorterKit(bin, M, g);
       stats.porter++;
-      rec('porter', fx, fz, H(fx, fz), 0.7);
+      rec('porter', fx, fz, H(fx, fz), 0.7, yaw);
       break;
     }
   }
@@ -2264,9 +2433,11 @@ export function buildFigures(sceneData, heightAt) {
         const fz = s.z + r;
         if (!usable(fx, fz, 0.8)) continue;
         occ.take(fx, fz, 0.8);
+        // 官员面向本景主殿（原来完全随机 ⇒ 背对殿宇）
+        const yaw = faceToward(s.x, s.z, fx, fz, (rnd() - 0.5) * 0.7);
         const M = new THREE.Matrix4().compose(
           new THREE.Vector3(fx, H(fx, fz), fz),
-          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rnd() * Math.PI * 2, 0)),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
           new THREE.Vector3(1, 1, 1)
         );
         addPerson(bin, M, {
@@ -2277,7 +2448,7 @@ export function buildFigures(sceneData, heightAt) {
           pose: nextPose('official'),
         });
         stats.official++;
-        rec('official', fx, fz, H(fx, fz), 0.8);
+        rec('official', fx, fz, H(fx, fz), 0.8, yaw);
         offCount++;
         done++;
       }
@@ -2299,9 +2470,11 @@ export function buildFigures(sceneData, heightAt) {
         const fz = s.z + r;
         if (!usable(fx, fz, 0.9)) continue;
         occ.take(fx, fz, 0.9);
+        // 仪仗执事面向本景主殿（原来完全随机 ⇒ 背对殿宇）
+        const yaw = faceToward(s.x, s.z, fx, fz, (rnd() - 0.5) * 0.7);
         const M = new THREE.Matrix4().compose(
           new THREE.Vector3(fx, H(fx, fz), fz),
-          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, rnd() * Math.PI * 2, 0)),
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
           new THREE.Vector3(1, 1, 1)
         );
         const kind = regaliaKinds[done % regaliaKinds.length];
@@ -2319,7 +2492,7 @@ export function buildFigures(sceneData, heightAt) {
         });
         addRegalia(bin, M, kind, g.s, g);
         stats.guard++;
-        rec('guard', fx, fz, H(fx, fz), 0.9);
+        rec('guard', fx, fz, H(fx, fz), 0.9, yaw);
         done++;
       }
     }
@@ -2343,12 +2516,16 @@ export function buildFigures(sceneData, heightAt) {
     const pt = p.sampler.at(rnd() * p.sampler.total);
     if (!pt) continue;
     const yaw = pt.yaw + (rnd() - 0.5) * 0.5;
-    const nx = -Math.sin(yaw);
-    const nz = Math.cos(yaw);
+    // ⚠⚠ **前后用行进方向 `dirOf`，不是 `(-sin, cos)`**。
+    //   原来用 `nx = -Math.sin(yaw); nz = Math.cos(yaw)`（行进方向的镜像）当"前后"：
+    //   斜向路径上它与行进方向差 90° ⇒ **轿夫被摆到轿厢的左右两侧，
+    //   根本不在轿杠两端** ⇒ 轿子看起来是"自己浮在路上"的。
+    //   轿厢自身的轿杠沿**局部 Z**（= 行进方向）⇒ 轿夫也必须沿行进方向排。
+    const fwd = dirOf(yaw);
     // 轿身 + 前后轿夫共占 3.6m
     const probe = [];
     for (const d of [-1.5, 0, 1.5]) {
-      probe.push([pt.x + nx * d, pt.z + nz * d]);
+      probe.push([pt.x + fwd.x * d, pt.z + fwd.z * d]);
     }
     let ok = true;
     for (const [qx, qz] of probe) {
@@ -2368,8 +2545,8 @@ export function buildFigures(sceneData, heightAt) {
     // 前后各一名轿夫：人站在**轿杠两端**，杠压在肩上、双手各握一根。
     // （原来人站在轿厢正中、只在原地伸手，轿厢把人整个吞掉了。）
     for (const side of [1, -1]) {
-      const bx = pt.x + nx * side * 1.45;
-      const bz = pt.z + nz * side * 1.45;
+      const bx = pt.x + fwd.x * side * 1.45;
+      const bz = pt.z + fwd.z * side * 1.45;
       const Mb = new THREE.Matrix4().compose(
         new THREE.Vector3(bx, H(bx, bz), bz),
         new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, 0)),
@@ -2387,11 +2564,16 @@ export function buildFigures(sceneData, heightAt) {
         pose: nextPose('bearer'),
       });
       stats.bearer++;
-      rec('bearer', bx, bz, H(bx, bz), 1.9);
+      rec('bearer', bx, bz, H(bx, bz), 1.9, yaw, {
+        // 轿夫的手必须**握在轿杠上**：手在轿厢局部 x=±poleX、y= poleY
+        // ⇒ 世界坐标 = 轿中心 ± 行进方向的垂向 ± poleX。
+        poleX: DIM.sedan.poleX,
+        poleY: DIM.sedan.poleY,
+      });
     }
     sedanCount++;
     stats.sedan++;
-    rec('sedan', pt.x, pt.z, H(pt.x, pt.z), 1.9);
+    rec('sedan', pt.x, pt.z, H(pt.x, pt.z), 1.9, yaw);
   }
 
   /* ================================================================
@@ -2406,10 +2588,11 @@ export function buildFigures(sceneData, heightAt) {
     const pt = p.sampler.at(rnd() * p.sampler.total);
     if (!pt) continue;
     const yaw = pt.yaw + (rnd() - 0.5) * 0.6;
-    const nx = -Math.sin(yaw);
-    const nz = Math.cos(yaw);
-    const ox = pt.x + nx * (rnd() < 0.5 ? -2.6 : 2.6);
-    const oz = pt.z + nz * (rnd() < 0.5 ? -2.6 : 2.6);
+    // 拴马在**路边** ⇒ 偏移必须用真正的侧向（行进方向的垂线）
+    const side = sideOf(yaw);
+    const off = rnd() < 0.5 ? -2.6 : 2.6;
+    const ox = pt.x + side.x * off;
+    const oz = pt.z + side.z * off;
     if (!usable(ox, oz, 1.7)) continue;
     if (nearScene(ox, oz, SCENE_KEEPOUT)) continue;
     occ.take(ox, oz, 1.7);
@@ -2421,7 +2604,7 @@ export function buildFigures(sceneData, heightAt) {
     addHorse(bin, M);
     horseCount++;
     stats.horse++;
-    rec('horse', ox, oz, H(ox, oz), 1.7);
+    rec('horse', ox, oz, H(ox, oz), 1.7, yaw);
   }
 
   /* ================================================================
@@ -2436,10 +2619,11 @@ export function buildFigures(sceneData, heightAt) {
     const pt = p.sampler.at(rnd() * p.sampler.total);
     if (!pt) continue;
     const yaw = pt.yaw + (rnd() - 0.5) * 0.5;
-    const nx = -Math.sin(yaw);
-    const nz = Math.cos(yaw);
-    const ox = pt.x + nx * (rnd() < 0.5 ? -3.2 : 3.2);
-    const oz = pt.z + nz * (rnd() < 0.5 ? -3.2 : 3.2);
+    // 板车停在**路边** ⇒ 真正的侧向偏移
+    const side = sideOf(yaw);
+    const off = rnd() < 0.5 ? -3.2 : 3.2;
+    const ox = pt.x + side.x * off;
+    const oz = pt.z + side.z * off;
     if (!usable(ox, oz, 2.0)) continue;
     if (nearScene(ox, oz, SCENE_KEEPOUT)) continue;
     occ.take(ox, oz, 2.0);
@@ -2451,7 +2635,7 @@ export function buildFigures(sceneData, heightAt) {
     addCart(bin, M);
     cartCount++;
     stats.cart++;
-    rec('cart', ox, oz, H(ox, oz), 2.0);
+    rec('cart', ox, oz, H(ox, oz), 2.0, yaw);
   }
 
   /* ================================================================
