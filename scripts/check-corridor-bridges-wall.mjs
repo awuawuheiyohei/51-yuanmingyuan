@@ -339,30 +339,47 @@ function checkBenchLegs(group) {
       const parts = splitParts(holder);
       const pos = geo.attributes.position;
 
-      // ② 跨水桥：**桥必须架在水面上**，不能沉底
+      // ② 跨水桥：**桥的两端必须架在水面上**，不能沉底
       //
-      // ⚠⚠ 判据演进（这一条改过两次）：
-      //   第一版「端点必须落在岸上（地面 ≥ 水位+0.5）」⇒
-      //     在**桥台**做出来之前是对的；有了桥台之后端点在水下是**合法**的
-      //     （桥台从水下/斜坡立到桥面，把桥接上岛岸）⇒ 判据失效、会一直误报。
-      //   第二版「桥面几何必须高于水位」⇒ 要区分「哪些顶点是桥面」，
-      //     而 `BoxGeometry` 的面**不共享顶点** ⇒ 连通分量拆出来是**面**不是盒
-      //     ⇒ 构件分类不可靠。
-      //   ⇒ **第三版（现在）**：用**纯几何量**——桥的**最高顶点**
-      //     （栏杆顶）。桥沉底时最高点 ≈ 湖底+0.95，远低于水位；
-      //     桥架在水上时最高点 = 水位+1.4+0.95+起拱 ⇒ 远高于水位。
-      //     ⇒ 一条判据同时覆盖「沉底」与「架得不够高」两种坏法。
-      if (br.overWater) {
-        const lv = waterAt((wx0 + wx1) / 2, (wz0 + wz1) / 2);
-        if (lv != null) {
-          let topMost = -Infinity;
-          for (const p of parts) {
-            for (const i of p.vids) topMost = Math.max(topMost, pos.getY(i));
+      // ⚠⚠⚠ 判据演进（这一条改过**三次**，两次被复核打回）：
+      //   ①「端点必须落在岸上（地面 ≥ 水位+0.5）」⇒
+      //     在**桥台**做出来之前是对的；有了桥台之后端点在水下是**合法**的 ⇒ 误报。
+      //   ②「桥的**最高顶点** > 水位+1.0」⇒
+      //     **被起拱骗了**：桥中段起拱 rise 最高 2.0 m ⇒ 最高点 = 桥面+2.0+0.95
+      //     ⇒ 即使**两端**的桥面沉到水下 1.2 m，最高点仍然远高于水位 ⇒ **漏报**。
+      //   ③（现在）：量**两端附近**的顶点，而不是整桥的最高点。
+      //     桥的**端点区**（距端点 4 m 内）没有桥墩、没有中段起拱
+      //     ⇒ 那里的顶点高度中位数 ≈ **桥面中心线高**
+      //     ⇒ 直接与水位比，就抓到了「两端泡水」。
+      //
+      // ⚠ 为什么用**中位数**：端点区里同时有桥面底/顶、栏杆底/顶、望柱，
+      //   桥面底与顶数量相同、栏杆较少 ⇒ 中位数落在桥面中心线上。
+      // ⚠⚠⚠ **要不要查这座桥，由「实测是否跨水」决定，不能看 `br.overWater` 标记**：
+      //   判据若只查「标记了 overWater 的桥」⇒ **漏标的桥会整个逃过检查**
+      //   （2026-12-01 复核实测：东南度桥漏标 overWater，判据却全绿）。
+      //   ⇒ 独立判据：端点地面低于「水位 + 0.5」⇒ 这座桥**实际上跨水** ⇒ 必须查。
+      const lvA = waterAt(wx0, wz0);
+      const lvB = waterAt(wx1, wz1);
+      const crossesWater =
+        (lvA != null && g0 < lvA + 0.5) || (lvB != null && g1 < lvB + 0.5);
+      if (crossesWater) {
+        for (const [gx, gz, tag] of [[wx0, wz0, '起'], [wx1, wz1, '终']]) {
+          const lv = waterAt(gx, gz);
+          if (lv == null) continue;
+          const ys = [];
+          for (let i = 0; i < pos.count; i++) {
+            const dx = pos.getX(i) - gx;
+            const dz = pos.getZ(i) - gz;
+            if (dx * dx + dz * dz > 16) continue; // 4 m 内
+            ys.push(pos.getY(i));
           }
-          if (topMost < lv + 1.0) {
+          if (!ys.length) continue;
+          ys.sort((a, b) => a - b);
+          const deckMid = ys[Math.floor(ys.length / 2)];
+          if (deckMid < lv + 0.3) {
             bad++;
             samples.push(
-              `${br.name}：桥的最高点 ${topMost.toFixed(2)} 低于水位+1.0（${(lv + 1.0).toFixed(2)}）⇒ 桥沉在湖里`
+              `${br.name}：${tag}端桥面 ${deckMid.toFixed(2)} 低于水位+0.3（${(lv + 0.3).toFixed(2)}）⇒ 桥头泡在水里`
             );
           }
         }
@@ -372,7 +389,8 @@ function checkBenchLegs(group) {
       //
       // ⚠ 判据用**位置**筛（距端点 3 m 内 + 竖直高度 > 1 m），
       //   不用「面积分类」—— BoxGeometry 的连通分量是**面**，按面积筛会筛错。
-      if (br.overWater) {
+      // ⚠ 同样按「实测跨水」决定要不要查，不看 overWater 标记。
+      if (crossesWater) {
         for (const [gx, gz, tag] of [[wx0, wz0, '起'], [wx1, wz1, '终']]) {
           let hasAbut = false;
           for (const p of parts) {
