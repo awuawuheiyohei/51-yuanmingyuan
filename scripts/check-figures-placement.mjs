@@ -45,7 +45,9 @@ import fs from 'node:fs';
 const R = new URL('..', import.meta.url).pathname;
 const sceneData = JSON.parse(fs.readFileSync(`${R}public/scene/scene.json`, 'utf8'));
 const { makeHeightSampler } = await import(`${R}src/scene/terrain.js`);
-const { buildFigures, CORRIDOR_FLOOR_H } = await import(`${R}src/scene/figures.js`);
+const { buildFigures, CORRIDOR_FLOOR_H, WATER_DEEP_TOL } = await import(
+  `${R}src/scene/figures.js`
+);
 
 const BUG = !!process.argv.includes('--bug');
 
@@ -108,17 +110,55 @@ const SLOPE_TOL = 0.02; // 坡度额外容差（米/米）
 
 /** 2️⃣ 不落水 */
 {
-  const waterY = sceneData.waterLevel ?? sceneData.water?.level ?? null;
-  if (waterY != null) {
-    let bad = 0;
-    for (const f of ledger) {
-      if (f.onCorridor) continue;
-      if (f.y < waterY - 0.05) bad++;
-    }
-    if (bad) fail(`${bad} 个人物站在水面以下`);
-    else pass('没有人物落水');
+  // ⚠⚠ 场景的水面在 `scene.json` 的 **`water` 数组**里（每项有 `level` 与 `ring`），
+  //   **没有**全局的 `waterLevel` 字段
+  //   ⇒ 第一版只读 terrain ⇒ 这条判据**从未真正生效**（一直打「跳过」）。
+  //   ⇒ 现在按「点在某个水面的 ring 内 + 该点脚底低于该水面水位」来判。
+  const waters = sceneData.water || [];
+  if (!waters.length) {
+    fail('scene.json 里没有 water 数组 ⇒ 落水判据无法执行');
   } else {
-    console.log('  · 场景无水位字段，跳过落水判据');
+    /** 点是否在多边形内（射线法） */
+    const inRing = (x, z, ring) => {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = ring[i][0];
+        const zi = ring[i][1];
+        const xj = ring[j][0];
+        const zj = ring[j][1];
+        if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+
+    let bad = 0;
+    const samples = [];
+    for (const f of ledger) {
+      // 船上的人按船算（船本来就浮在水上）
+      if (f.kind === 'boat') continue;
+      for (const w of waters) {
+        if (!inRing(f.x, f.z, w.ring)) continue;
+        // 该点在水面范围内 ⇒ 脚底必须**高于**这个水面
+        //
+        // ⚠ 阈值必须与 `figures.js → makeWaterTest` 的**同一个常量**
+        //   （`WATER_DEEP_TOL`）⇒ 不会出现「自检报落水、但模型里就是这么放的」
+        //   这种口径打架。开凿边界带上（比水位低 10~15cm）视作站在浅滩上。
+        if (f.y < w.level - WATER_DEEP_TOL) {
+          bad++;
+          if (samples.length < 5) {
+            samples.push(
+              `${f.kind}@(${f.x.toFixed(1)},${f.z.toFixed(1)}) 脚底 ${f.y.toFixed(2)} < 水位 ${w.level.toFixed(2)}`
+            );
+          }
+        }
+        break; // 只判第一个命中的水面（点不会同时在两个水里）
+      }
+    }
+    if (bad) {
+      fail(`${bad}/${ledger.length} 个人物落水 —— ${samples.join('；')}`);
+    } else {
+      pass(`没有人物落水（按 ${waters.length} 片水面逐一判定）`);
+    }
   }
 }
 

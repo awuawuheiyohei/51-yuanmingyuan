@@ -43,6 +43,9 @@ export function buildCurveBridge({
   bow = 0,
   waterY = null,
   seg = 12,
+  /** 端点 A / B 的地面高程（米）。用于立**桥台**把桥接上岸。 */
+  groundY0 = null,
+  groundY1 = null,
 }) {
   const dx = x1 - x0;
   const dz = z1 - z0;
@@ -114,6 +117,48 @@ export function buildCurveBridge({
       }
     }
   }
+
+  /**
+   * ④ **桥台**（桥头的石砌台座）—— 把桥接上岸。
+   *
+   * ## 为什么必须有
+   *
+   * 跨水桥的桥面高 = **水位 + 1.4**（`layout.js` 的 `overWater` 分支），
+   * 而桥的**端点**常常落在岛缘**斜坡的水下部分**（端点地面高程低于水位）
+   * ⇒ 桥头若没有台座，就**悬在水面上方**，两头都接不到岸
+   * ⇒ 渲染实测（2026-11-30 俯视）：桥像一根**插在水里的细杆**，两头断在水里。
+   *
+   * ## 做法
+   *
+   * 在每个端点处立一个**石台**：
+   *   · 底 = 端点地面（或水面，取低的）
+   *   · 顶 = 桥面底（桥面盒的下沿）
+   *   · 平面尺寸比桥面略宽（像岸上的桥墩墩帽）
+   *
+   * ⚠ 形制属**推定**：清式园林的桥头常有石台/踏跺上岸，
+   *   本项目无实测依据 ⇒ 标为推定，形状从简（素面石台，不做雕饰）。
+   *
+   * @param {number} y0 桥面中心线高（端点 A）
+   * @param {number} y1 桥面中心线高（端点 B）
+   * @param {number} groundY 端点地面高程（低于水面时用）
+   * @param {number|null} waterY 水面高程
+   */
+  const ABUT = { w: 4.2, d: 4.2 };
+  const addAbutment = (px, pz, deckY, groundY) => {
+    const base = Math.min(groundY ?? deckY, waterY ?? groundY ?? deckY);
+    const top = deckY - THICK / 2;
+    const h = top - base;
+    if (h < 0.25) return; // 桥面本来就贴着地 ⇒ 不需要台座
+    const g = new THREE.BoxGeometry(ABUT.w, h, ABUT.d);
+    g.translate(px, base + h / 2, pz);
+    parts.push(g);
+    // 台座压顶（略出挑的一道线脚）
+    const cap = new THREE.BoxGeometry(ABUT.w + 0.36, 0.16, ABUT.d + 0.36);
+    cap.translate(px, top + 0.08, pz);
+    parts.push(cap);
+  };
+  addAbutment(pts[0].x, pts[0].z, pts[0].y, groundY0);
+  addAbutment(pts[pts.length - 1].x, pts[pts.length - 1].z, pts[pts.length - 1].y, groundY1);
 
   // ③ 桥墩：跨中两座，从桥面下到水面
   if (waterY != null) {

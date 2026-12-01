@@ -472,6 +472,9 @@ function buildSceneCluster(scene, heightAt, rnd, outFootprints = [], edgeParts =
         rise: br.rise ?? 1.4,
         bow: br.bow ?? 0,
         waterY: br.waterY ?? null,
+        // 桥台用：端点地面高程（跨水桥的端点常在岛缘斜坡的水下部分）
+        groundY0: heightAt(wx0, wz0) ?? 0,
+        groundY1: heightAt(wx1, wz1) ?? 0,
       });
       if (g) {
         g.userData.bridgeName = br.name;

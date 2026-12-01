@@ -51,6 +51,7 @@ const R = new URL('..', import.meta.url).pathname;
 const sceneData = JSON.parse(fs.readFileSync(`${R}public/scene/scene.json`, 'utf8'));
 const { makeHeightSampler } = await import(`${R}src/scene/terrain.js`);
 const { corridorSkeleton, CORRIDOR } = await import(`${R}src/scene/corridor.js`);
+const { SCENE_PROGRAM } = await import(`${R}src/scene/scenes-program.js`);
 
 const BUG = !!process.argv.includes('--bug');
 
@@ -160,7 +161,245 @@ function checkBenchLegs(group) {
   }
 }
 
-/* ------------------------------------------------------------------ ③ 廊地坪高度一致 */
+/* ------------------------------------------------------------------ ③ 园墙：贴地分段 */
+
+/**
+ * **园墙必须贴地**（墙底不能悬在坡上，也不能埋进地里）。
+ *
+ * ## 基准（铁律 ③）
+ *
+ * 园墙是**分段**建的（每段 3.0 m），每段取**自己中心点**的地面高程，
+ * 墙身底面 = 该高程 − 0.25（埋深）。
+ * ⇒ 在坡地上，段的**两端**地面可能比中心高 ⇒ **墙底就在两端悬空了**。
+ *
+ * ⇒ 判据：每段墙的**最低点**必须 ≤ 该段两端地面高程（不悬空）
+ *   且 ≥ 两端地面高程 − 0.25 − 容差（不埋太深）。
+ *
+ * ⚠ 这条对**每一段**都查，不是查包围盒 ⇒ 包围盒会把整道墙的最低点
+ *   与最高点混在一起，永远"通过"。
+ */
+{
+  const ring = sceneData.park || [];
+  if (ring.length < 3) {
+    fail('scene.json 里没有 park 环 ⇒ 园墙判据无法执行');
+  } else {
+    const SEG_LEN = 3.0;
+    const WALL_H = 4.5;
+    const WALL_T = 0.8;
+    const BURY = 0.25; // 墙身埋深（park-wall.js）
+    let float = 0;
+    let buried = 0;
+    const samples = [];
+    for (let i = 0; i < ring.length; i++) {
+      const a = ring[i];
+      const b = ring[(i + 1) % ring.length];
+      const dx = b[0] - a[0];
+      const dz = b[1] - a[1];
+      const len = Math.hypot(dx, dz);
+      if (len < 0.5) continue;
+      const n = Math.max(1, Math.round(len / SEG_LEN));
+      for (let k = 0; k < n; k++) {
+        const t = (k + 0.5) / n;
+        const mx = a[0] + dx * t;
+        const mz = a[1] + dz * t;
+        const yMid = heightAt(mx, mz) ?? 0;
+        // 段的两端地面高程（墙底要盖住它们）
+        const t0 = k / n;
+        const t1 = (k + 1) / n;
+        const gA = heightAt(a[0] + dx * t0, a[1] + dz * t0) ?? 0;
+        const gB = heightAt(a[0] + dx * t1, a[1] + dz * t1) ?? 0;
+        const gMin = Math.min(gA, gB);
+        const gMax = Math.max(gA, gB);
+        const wallBottom = yMid - BURY;
+        // 墙底必须**不高于**两端地面（否则墙底在坡上悬空）
+        if (wallBottom > gMin + 0.05) {
+          float++;
+          if (samples.length < 4)
+            samples.push(
+              `段(${mx.toFixed(0)},${mz.toFixed(0)}) 墙底 ${wallBottom.toFixed(2)} 高出端点地面 ${gMin.toFixed(2)}`
+            );
+        }
+        // 墙底也不能**深埋**太多（超过埋深 + 一段内的落差）
+        if (wallBottom < gMax - BURY - (gMax - gMin) - 0.05) {
+          buried++;
+        }
+      }
+    }
+    if (float) fail(`${float} 段园墙**悬空**（墙底高于端点地面）—— ${samples.join('；')}`);
+    else if (buried) fail(`${buried} 段园墙**埋太深**`);
+    else pass(`园墙 ${ring.length} 段全部贴地（不悬空、不埋太深）`);
+    void WALL_H;
+    void WALL_T;
+  }
+}
+
+/* ------------------------------------------------------------------ ④ 桥：几何级 */
+
+/**
+ * **桥的几何级检查**（量**真的桥**，不是验参数）。
+ *
+ * ## ⚠⚠ 上一版犯的错（反向验证逼出来的）
+ *
+ * 第一版判据是 `const deck = level + 1.4; if (deck <= level + 0.5) fail()`
+ * ⇒ 那是**恒等式**：deck 自己就是从 level 算出来的 ⇒ **永远不可能失败**
+ * ⇒ 反向验证（把桥面压到 level+0.1）竟然**通过**了 ⇒ 判据无效。
+ * ⇒ 教训：**判据不能验证自己刚算出来的数**，必须去量**实际几何**。
+ *
+ * ## 判据（基准 = 桥的**柱脚地坪 / 水位**，不是台基顶 —— 铁律 ③）
+ *
+ * ① **桥两端要接得上岸**：真实桥面的**端部顶面**高程
+ *    必须等于该端的期望桥面高 + 桥面厚度/2（误差 ≤ 0.12m）
+ * ② **跨水桥的端点必须落在岸上**（不是水里）：
+ *    端点地面高程必须高于**该处水面** 0.5m 以上
+ *    ⇒ 否则桥接不到岸，整座桥悬在水里
+ * ③ **桥面不得沉进水里**：跨水桥的桥面最低点必须高于水位 0.5m
+ * ④ **桥墩必须落到水面**（该桥声明了 `waterY` 时）
+ *
+ * ## ⚠ 关于 `overWater` 分支是死代码这件事
+ *
+ * ⚠ `layout.js` 用 `scene.waterLevel`，而 **`scene.json` 的 `scenes[]` 里
+ *   从来没有 `waterLevel` 字段**（`build-scene.mjs` 里那个 `s2.waterLevel = w.level`
+ *   是**构建期**的对象，没写进 scene.json）
+ *   ⇒ `overWater` 桥**永远**走 `heightAt(端点) + 0.15` 这一支，
+ *   「水位 + 1.4」那一支是死代码。
+ * ⇒ 因此判据**不能**按「参数意图」写（会天天误报），
+ *   只能按**物理事实**写：桥面接不接得上岸、会不会沉进水里。
+ */
+{
+  const scenes = sceneData.scenes || [];
+  const bridges = [];
+  for (const s of scenes) {
+    const program = SCENE_PROGRAM[s.name];
+    if (!program) continue;
+    for (const br of program.bridges || []) {
+      bridges.push({ s, br });
+    }
+  }
+  if (!bridges.length) {
+    console.log('  · 场景里没有桥，跳过桥判据');
+  } else {
+    const { buildCurveBridge } = await import(`${R}src/scene/bridges.js`);
+    /** 点落在哪个水面里（取最高的那片） */
+    const inRing = (x, z, ring) => {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const xi = ring[i][0];
+        const zi = ring[i][1];
+        const xj = ring[j][0];
+        const zj = ring[j][1];
+        if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+      }
+      return inside;
+    };
+    const waterAt = (x, z) => {
+      let lv = null;
+      for (const w of sceneData.water || []) {
+        if (!w.ring || w.ring.length < 3) continue;
+        if (!inRing(x, z, w.ring)) continue;
+        if (lv == null || w.level > lv) lv = w.level;
+      }
+      return lv;
+    };
+
+    let bad = 0;
+    const samples = [];
+    let checked = 0;
+    for (const { s, br } of bridges) {
+      const wx0 = s.x + br.from[0];
+      const wz0 = s.z + br.from[1];
+      const wx1 = s.x + br.to[0];
+      const wz1 = s.z + br.to[1];
+      const g0 = heightAt(wx0, wz0) ?? 0;
+      const g1 = heightAt(wx1, wz1) ?? 0;
+      const lift = br.lift ?? 0;
+      // ⚠⚠ 参数必须与 `layout.js → buildCurveBridge` 的调用**逐字一致**，
+      //   否则自检重建出来的不是场景里那座桥（第一版漏了 `overWater` 分支
+      //   ⇒ 自检自己造了一座沉底桥，然后义正词严地报「桥沉在湖里」）。
+      //
+      //   `scene.waterLevel` 现在**真的在 scene.json 里**了
+      //   （`build-scene.mjs` 把水位赋值挪到开凿之后，见那里的注释）。
+      const level = s.waterLevel ?? null;
+      const overWater = !!br.overWater && level != null;
+      const y0 = overWater ? level + 1.4 : g0 + 0.15 + lift;
+      const y1 = overWater ? level + 1.4 : g1 + 0.15 + lift;
+      const geo = buildCurveBridge({
+        x0: wx0, z0: wz0, x1: wx1, z1: wz1,
+        y0, y1,
+        width: br.width ?? 3.2,
+        rise: br.rise ?? 1.4,
+        bow: br.bow ?? 0,
+        waterY: br.waterY ?? null,
+        groundY0: g0,
+        groundY1: g1,
+      });
+      if (!geo) continue;
+      checked++;
+      const holder = new THREE.Mesh(geo, new THREE.MeshBasicMaterial());
+      holder.updateMatrixWorld(true);
+      const parts = splitParts(holder);
+      const pos = geo.attributes.position;
+
+      // ② 跨水桥：**桥必须架在水面上**，不能沉底
+      //
+      // ⚠⚠ 判据演进（这一条改过两次）：
+      //   第一版「端点必须落在岸上（地面 ≥ 水位+0.5）」⇒
+      //     在**桥台**做出来之前是对的；有了桥台之后端点在水下是**合法**的
+      //     （桥台从水下/斜坡立到桥面，把桥接上岛岸）⇒ 判据失效、会一直误报。
+      //   第二版「桥面几何必须高于水位」⇒ 要区分「哪些顶点是桥面」，
+      //     而 `BoxGeometry` 的面**不共享顶点** ⇒ 连通分量拆出来是**面**不是盒
+      //     ⇒ 构件分类不可靠。
+      //   ⇒ **第三版（现在）**：用**纯几何量**——桥的**最高顶点**
+      //     （栏杆顶）。桥沉底时最高点 ≈ 湖底+0.95，远低于水位；
+      //     桥架在水上时最高点 = 水位+1.4+0.95+起拱 ⇒ 远高于水位。
+      //     ⇒ 一条判据同时覆盖「沉底」与「架得不够高」两种坏法。
+      if (br.overWater) {
+        const lv = waterAt((wx0 + wx1) / 2, (wz0 + wz1) / 2);
+        if (lv != null) {
+          let topMost = -Infinity;
+          for (const p of parts) {
+            for (const i of p.vids) topMost = Math.max(topMost, pos.getY(i));
+          }
+          if (topMost < lv + 1.0) {
+            bad++;
+            samples.push(
+              `${br.name}：桥的最高点 ${topMost.toFixed(2)} 低于水位+1.0（${(lv + 1.0).toFixed(2)}）⇒ 桥沉在湖里`
+            );
+          }
+        }
+      }
+
+      // ③ 桥头要有**桥台**接岸（否则桥头悬在半空）
+      //
+      // ⚠ 判据用**位置**筛（距端点 3 m 内 + 竖直高度 > 1 m），
+      //   不用「面积分类」—— BoxGeometry 的连通分量是**面**，按面积筛会筛错。
+      if (br.overWater) {
+        for (const [gx, gz, tag] of [[wx0, wz0, '起'], [wx1, wz1, '终']]) {
+          let hasAbut = false;
+          for (const p of parts) {
+            const dx = p.max[0] - p.min[0];
+            const dy = p.max[1] - p.min[1];
+            const dz = p.max[2] - p.min[2];
+            if (dy < 1.0) continue;
+            if (Math.max(dx, dz) > 6) continue; // 太宽的 ⇒ 不是台座
+            const cxp = (p.min[0] + p.max[0]) / 2;
+            const czp = (p.min[2] + p.max[2]) / 2;
+            if ((cxp - gx) ** 2 + (czp - gz) ** 2 > 9) continue;
+            hasAbut = true;
+            break;
+          }
+          if (!hasAbut) {
+            bad++;
+            samples.push(`${br.name}：${tag}端没有桥台 ⇒ 桥头悬空，接不到岸`);
+          }
+        }
+      }
+    }
+    if (bad) fail(`${bad} 处桥的几何有问题 —— ${samples.slice(0, 4).join('；')}`);
+    else pass(`桥全部架在水面上且桥头有桥台（${checked} 座跨水桥）`);
+  }
+}
+
+/* ------------------------------------------------------------------ ⑤ 廊地坪高度一致 */
 
 {
   // `figures.js` 硬编码了廊地坪高度（怕 import corridor.js 会拖进 DOM 依赖）

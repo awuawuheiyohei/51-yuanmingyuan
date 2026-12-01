@@ -539,18 +539,6 @@ async function main() {
     return { ...sp, x, z, level: near?.level ?? 41 };
   });
 
-  /* ---- 给每个景记下所在水面的水位 ----
-   * 曲桥（蓬岛瑶台的十一座）要按**水面**定桥面高程：
-   * 端点若落在水里，`heightAt` 给的是湖底 ⇒ 整座桥沉到湖底看不见。 */
-  for (const s2 of sceneOut) {
-    for (const w of waterKeep) {
-      if (!w.ring || w.ring.length < 3) continue;
-      if (pointInRing(s2.x, s2.z, w.ring)) {
-        s2.waterLevel = w.level;
-        break;
-      }
-    }
-  }
 
   // 逐景水景：考据中明确有池的景，在其旁补一小片水面
   let pondAdded = 0;
@@ -634,6 +622,33 @@ async function main() {
     }
   }
   console.log('  ✓ 已按水位开凿湖池地形');
+
+  /* ---- 给每个景记下所在水面的水位 ----
+   * 曲桥（蓬岛瑶台的十一座）要按**水面**定桥面高程：
+   * 端点若落在水里，`heightAt` 给的是湖底 ⇒ 整座桥沉到湖底看不见。
+   *
+   * ⚠⚠ **必须放在「算水位 + 开凿」之后**（2026-11-30 修）：
+   *   原来这段在**算水位之前**跑 ⇒
+   *     ① 那时 `w.level` 还是 `null`（水位在下面才按岸线高程算）；
+   *     ② 那时水面环**还没开凿/护岸**，景中心常常不在任何环内
+   *        （蓬岛瑶台是**堆出来**的中岛，开凿后才落在福海的水环里）
+   *   ⇒ `s2.waterLevel` **一次都没被赋值** ⇒ scene.json 里没有这个字段
+   *   ⇒ 运行期 `layout.js` 的 `overWater` 分支永远走不到
+   *   ⇒ 十一座曲桥全部按**湖底**高程建 ⇒ 整条泡在湖里（渲染实测确认）。
+   */
+  let waterLevelTagged = 0;
+  for (const s2 of sceneOut) {
+    for (const w of waterKeep) {
+      if (!w.ring || w.ring.length < 3) continue;
+      if (w.level == null) continue;
+      if (pointInRing(s2.x, s2.z, w.ring)) {
+        s2.waterLevel = w.level;
+        waterLevelTagged++;
+        break;
+      }
+    }
+  }
+  console.log(`  ✓ 景的水位已记入 scene.json（${waterLevelTagged} 景）`);
 
   // 开凿会在栅格上留下台阶，水面半透明时会透出来 —— 做一次平滑
   const smooth = heights.slice();

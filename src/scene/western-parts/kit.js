@@ -705,6 +705,23 @@ export function octagonalEntablature(radius, depth, opts = {}) {
  */
 export function archVoussoirs(radius, thickness, depth, count = 9, opts = {}) {
   const { keystone = true, gap = 0.016, keystoneScale = 1.2 } = opts;
+  // ⚠⚠ **count 必须是奇数**，否则**拱心石判不出来**。
+  //
+  //   拱心石的判定是「块的角度中点落在正中 ± 0.55 块宽」：
+  //   `mid = π − (i + 0.5)·step`，`step = π/count`。
+  //   count 为奇数时恰有一块的中点正好落在 π/2（券顶正中）；
+  //   count 为偶数时正中落在**两块之间的缝里** ⇒
+  //   要么一块拱心石都没有（券洞顶部是平的），要么两块同时被放大
+  //   （拱心石变成「双心石」，完全不是巴洛克的做法）。
+  //
+  // ⇒ 这里**指名道姓地抛错**，不让它静默生成一个没有拱心石的券洞
+  //   （AGENTS §4.1.41：静默失败最危险）。
+  if (keystone && count % 2 === 0) {
+    throw new Error(
+      `archVoussoirs: count=${count} 是偶数 ⇒ 拱心石无法落在券顶正中` +
+        `（要么没有拱心石、要么变成双心石）。请改用奇数（7 / 9 / 13 …）。`
+    );
+  }
   const parts = [];
   const step = Math.PI / count;
   for (let i = 0; i < count; i++) {

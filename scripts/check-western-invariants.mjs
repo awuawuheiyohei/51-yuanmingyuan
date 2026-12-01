@@ -63,8 +63,18 @@ const R = new URL('..', import.meta.url).pathname;
 const sceneData = JSON.parse(fs.readFileSync(`${R}public/scene/scene.json`, 'utf8'));
 const { makeHeightSampler } = await import(`${R}src/scene/terrain.js`);
 const { buildWesternSite, WEST_SITE_NAMES } = await import(`${R}src/scene/western.js`);
+const { archVoussoirs } = await import(`${R}src/scene/western-parts/kit.js`);
 
 const BUG = !!process.argv.includes('--bug');
+
+/**
+ * 券石环在代码里**真实用到**的块数。
+ * ⚠ 别手填：改调用点时要同步（自检会交叉校验）。
+ *   · `xianfashan.js` → 八角四券石亭：7
+ *   · `kit.js → windowSurround` → 券花窗：9
+ *   · `fountain.js` → 喷泉拱：13
+ */
+const ARCH_COUNTS = [7, 9, 13];
 
 /** 屋面桶（这些是"盖子"，不算穿出） */
 const ROOF_BUCKETS = new Set(['tile', 'tilePlain']);
@@ -202,23 +212,80 @@ function findRoofProtrusions(roofMeshes, structMeshes) {
 /* ------------------------------------------------------------------ 券石 */
 
 /**
- * 检查 `archVoussoirs` 的拱心石是否在正中。
+ * **券洞拱心石的实际几何检查**（不是数 `count` 的逻辑）。
  *
- * 巴洛克券洞的识别特征：**拱心石（keystone）居中**。
- * `archVoussoirs` 把半圆分成 `count` 块，拱心石判定是
- * 「块的角度中点落在正中 ± 0.55 块宽」⇒
- * **count 为偶数时可能一块都没有**（正中落在两块之间的缝里）。
+ * 巴洛克券洞的识别特征：**拱心石（keystone）居中**，
+ * 且它比两侧券石**径向更厚**（外凸）。
+ *
+ * 做法：真的生成一圈券石 ⇒ 按连通分量拆成「一块一块」
+ * ⇒ 每块的顶点都落在以原点为心的两个同心圆上（内半径 r / 外半径 r+t）
+ * ⇒ 拱心石 = **外半径更大**的那块（厚 1.2×）
+ * ⇒ 验它的**角度中心**是否在券顶正中（π/2）。
+ *
+ * ⚠ 基准取「券石环自己的圆心」，不是建筑的位置 ——
+ *   券石环是 `ExtrudeGeometry`，局部原点在**圆心**（见 kit.js）。
  */
-function checkKeystone(count) {
-  const step = Math.PI / count;
-  const keys = [];
-  for (let i = 0; i < count; i++) {
-    const a0 = Math.PI - i * step;
-    const a1 = Math.PI - (i + 1) * step;
-    const mid = (a0 + a1) / 2;
-    if (Math.abs(mid - Math.PI / 2) < step * 0.55) keys.push(i);
+function checkKeystoneGeometry(archVoussoirs, count) {
+  const R = 2.0;
+  const T = 0.3;
+  const D = 0.4;
+  const geo = archVoussoirs(R, T, D, count);
+  if (!geo) return { ok: false, why: '券石环没生成' };
+
+  // 拆成「一块一块」（复用 splitParts：连通分量）
+  const holder = new THREE.Mesh(geo, new THREE.MeshBasicMaterial());
+  holder.updateMatrixWorld(true);
+  const parts = splitParts(holder);
+  if (parts.length !== count) {
+    return { ok: false, why: `拆出 ${parts.length} 块，应为 ${count} 块` };
   }
-  return keys;
+
+  // 每块：**逐件**统计内/外半径 + 角度中心
+  //
+  // ⚠⚠ 必须用该连通件**自己的顶点**（`vids`），
+  //   用整块几何的顶点会让每块的 rMin/rMax 都等于整个环的范围
+  //   ⇒ 分不出哪块是拱心石（这一版就踩过：厚券石 0 块）。
+  const pos = geo.attributes.position;
+  const info = [];
+  for (const p of parts) {
+    let rMin = Infinity;
+    let rMax = 0;
+    let ux = 0;
+    let uy = 0;
+    for (const i of p.vids) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const r = Math.hypot(x, y);
+      if (r < rMin) rMin = r;
+      if (r > rMax) rMax = r;
+      if (r > 1e-6) {
+        ux += x / r;
+        uy += y / r;
+      }
+    }
+    info.push({ rMin, rMax, ang: Math.atan2(uy, ux) });
+  }
+
+  const baseT = Math.min(...info.map((i) => i.rMax - i.rMin));
+  const keys = info.filter((i) => i.rMax - i.rMin > baseT * 1.1);
+  if (keys.length !== 1) {
+    return { ok: false, why: `厚券石有 ${keys.length} 块（应为 1 块）` };
+  }
+  const key = keys[0];
+  // 券顶正中 = π/2（券石环从 π 起逆时针铺到 0，正中即 π/2）
+  let d = Math.abs(key.ang - Math.PI / 2);
+  if (d > Math.PI) d = Math.PI * 2 - d;
+  const tol = (Math.PI / count) * 0.6;
+  if (d > tol) {
+    return {
+      ok: false,
+      why: `拱心石角度中心 ${((key.ang * 180) / Math.PI).toFixed(1)}°，偏离券顶正中 ${(
+        (d * 180) /
+        Math.PI
+      ).toFixed(1)}°（容差 ${((tol * 180) / Math.PI).toFixed(1)}°）`,
+    };
+  }
+  return { ok: true, rMin: key.rMin, rMax: key.rMax, ang: key.ang };
 }
 
 /* ------------------------------------------------------------------ 主流程 */
@@ -261,10 +328,18 @@ for (const name of WEST_SITE_NAMES) {
     pass(`${name}：无构件穿出屋面`);
   }
 
-  /* ---- ② 券石环拱心石 ---- */
-  const badCount = [7, 9, 13].filter((n) => checkKeystone(n).length !== 1);
-  if (badCount.length) {
-    fail(`${name}：券石环 count=${badCount.join('/')} 时拱心石不在正中`);
+  /* ---- ② 券石环拱心石（实际几何） ---- */
+  if (!archVoussoirs) {
+    fail('拿不到 archVoussoirs ⇒ 券洞判据无法执行');
+  } else {
+    // ⚠ 用**代码里真实用到的** count：线法山 7 / 券花窗 9 / 喷泉拱 13
+    for (const count of ARCH_COUNTS) {
+      const r = checkKeystoneGeometry(archVoussoirs, count);
+      if (!r.ok) fail(`券洞（count=${count}）拱心石不对：${r.why}`);
+    }
+    if (ARCH_COUNTS.every((c) => checkKeystoneGeometry(archVoussoirs, c).ok)) {
+      pass(`券洞拱心石居中且径向外凸（count=${ARCH_COUNTS.join('/')}）`);
+    }
   }
 
   /* ---- ③ NaN ---- */

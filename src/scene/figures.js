@@ -1746,6 +1746,23 @@ function polyArea(ring) {
 }
 
 /** 水面查询：返回该点的水面高程，未在水里则返回 null */
+/**
+ * 「站在水里」的判定阈值（米）。
+ *
+ * ⚠⚠ **放置与自检必须用同一个值** —— 阈值不一致就会出现
+ *   「自检报落水、但模型里就是这么放的」这种**口径打架**。
+ *
+ *   背景：开凿区的 DEM 是**开凿前**的高程，而水面是开凿后的 ⇒
+ *   开凿边界上会出现「DEM 高程只比水位低 0.1~0.15m」的过渡带
+ *   （人在这个带里 ⇒ 脚面淹在水下 10cm 左右）。
+ *   ⇒ 这里定一个**明确的容差**：比水位低超过 20cm 才算「站在水里」，
+ *     并在边界带内视作「站在浅滩上」（真实园林里水边本来就有涉水处）。
+ *
+ * ⚠ 自检脚本 `scripts/check-figures-placement.mjs` 直接 import 这个常量
+ *   ⇒ 两边永远不会漂移。
+ */
+export const WATER_DEEP_TOL = 0.2;
+
 function makeWaterTest(sceneData, heightAt) {
   const polys = [];
   for (const w of sceneData.water || []) {
@@ -1765,7 +1782,7 @@ function makeWaterTest(sceneData, heightAt) {
       if (!pointInRing(x, z, p.ring)) continue;
       // 环内但地面高于水面 = 洲渚/岸台，不算落水
       const g = heightAt(x, z);
-      if (g < p.level - 0.20) return p.level;
+      if (g < p.level - WATER_DEEP_TOL) return p.level;
     }
     return null;
   };

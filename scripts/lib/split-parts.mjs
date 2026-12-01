@@ -23,7 +23,7 @@ import * as THREE from 'three';
 /**
  * 把一个 mesh 的三角形按连通分量拆开。
  * @param {THREE.Mesh} mesh
- * @returns {{n:number, min:number[], max:number[]}[]}
+ * @returns {{n:number, min:number[], max:number[], vids:number[]}[]}
  */
 export function splitParts(mesh) {
   const geo = mesh.geometry;
@@ -71,11 +71,18 @@ export function splitParts(mesh) {
     const r = find(key(ii[0]));
     let e = comp.get(r);
     if (!e) {
-      e = { n: 0, min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity] };
+      e = {
+        n: 0,
+        min: [Infinity, Infinity, Infinity],
+        max: [-Infinity, -Infinity, -Infinity],
+        /** 该连通件的顶点索引（用于逐件统计，不是整块几何） */
+        vids: [],
+      };
       comp.set(r, e);
     }
     e.n++;
     for (const i of ii) {
+      e.vids.push(i);
       const x = pos.getX(i);
       const y = pos.getY(i);
       const z = pos.getZ(i);
