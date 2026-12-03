@@ -21,7 +21,7 @@ installDomStub();
 const R = new URL('..', import.meta.url).pathname;
 const sceneData = JSON.parse(fs.readFileSync(`${R}public/scene/scene.json`, 'utf8'));
 const { makeHeightSampler } = await import(`${R}src/scene/terrain.js`);
-const { buildWesternEnsemble } = await import(`${R}src/scene/western.js`);
+const { buildWesternEnsemble, buildWesternSite } = await import(`${R}src/scene/western.js`);
 
 const args = Object.fromEntries(
   process.argv.slice(2).map((a) => {
@@ -30,14 +30,37 @@ const args = Object.fromEntries(
   })
 );
 const AT = args.at ? String(args.at) : null;
+const SITE = args.site ? String(args.site) : null;
 const SIZE = Number(args.size || 0) || null;
 const BUCKETS = args.bucket ? String(args.bucket).split(',') : null;
 
 const heightAt = makeHeightSampler(sceneData);
-const group = buildWesternEnsemble(sceneData, heightAt);
-if (!group) {
-  console.error('西洋楼没建出来');
-  process.exit(1);
+
+/**
+ * 两种取几何的方式：
+ *
+ * ⚠ `--at=<名>`  = **整片**西洋楼 + 裁剪盒（老办法）
+ *   ⇒ 裁剪盒会把**邻处**的几何也切进来（三角面被切断），
+ *     逐件细查时看不清「这一件的完整形状」。
+ *
+ * ✅ `--site=<名>` = **只建这一处**（`buildWesternSite`，2026-11-30 新增）
+ *   ⇒ 每桶一个 Mesh、**不被裁剪**、不被邻处几何干扰
+ *   ⇒ 逐件细查（西洋楼构件级体检）用这个。
+ */
+let group;
+if (SITE) {
+  group = buildWesternSite(sceneData, heightAt, SITE);
+  if (!group) {
+    console.error(`建不出「${SITE}」`);
+    process.exit(1);
+  }
+  console.log(`单处导出：${SITE}`);
+} else {
+  group = buildWesternEnsemble(sceneData, heightAt);
+  if (!group) {
+    console.error('西洋楼没建出来');
+    process.exit(1);
+  }
 }
 group.updateMatrixWorld(true);
 
@@ -122,7 +145,7 @@ for (const child of group.children) {
   }
 }
 
-const tag = AT ? `-${AT}` : '';
+const tag = SITE ? `-${SITE}` : AT ? `-${AT}` : '';
 const path = `/tmp/west${tag}.stl`;
 const nTri = writeBinarySTL(path, tris, `yuanmingyuan western${AT ? ' ' + AT : ''}`);
 console.log(`${path}  三角 ${nTri}`);

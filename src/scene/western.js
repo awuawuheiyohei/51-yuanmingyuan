@@ -93,7 +93,7 @@ function makeGround(bx, by, bz, brot, heightAt) {
  * ⚠ `debugView` 决定该处是否进 `?view=west&b=<名>` 的机位表
  *   （泽兰堂/转湘帆是中式官式小殿，不进西洋楼机位表）。
  */
-const WEST_SITE_SPECS = [
+export const WEST_SITE_SPECS = [
   /* ------------------------------------------------------------ 谐奇趣 */
   {
     name: '谐奇趣',
@@ -161,7 +161,9 @@ const WEST_SITE_SPECS = [
       return { x: hy.x, y: ctx.heightAt(hy.x, hy.z), z: hy.z, rotY };
     },
     build(c, p, ctx) {
-      buildHaiYanTang(c, { ...p, ground: groundFor(p, ctx) });
+      const r = buildHaiYanTang(c, { ...p, ground: groundFor(p, ctx) });
+      // 前/后楼的占地（供离线自检判「不得交叠 / 长轴垂直」）
+      if (r && r.footprints) c.__footprints = r.footprints;
     },
   },
 
@@ -398,6 +400,7 @@ export function buildWesternSite(sceneData, heightAt, name) {
   const c = createCollector(makeWesternMaterials());
   spec.build(c, p, ctx);
   const group = c.build();
+  group.userData.footprints = c.__footprints || null;
   group.name = `west-${name}`;
   group.userData.siteName = name;
   group.userData.ownerName = name;

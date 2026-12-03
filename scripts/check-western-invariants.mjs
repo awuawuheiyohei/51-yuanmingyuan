@@ -62,7 +62,9 @@ installDomStub();
 const R = new URL('..', import.meta.url).pathname;
 const sceneData = JSON.parse(fs.readFileSync(`${R}public/scene/scene.json`, 'utf8'));
 const { makeHeightSampler } = await import(`${R}src/scene/terrain.js`);
-const { buildWesternSite, WEST_SITE_NAMES } = await import(`${R}src/scene/western.js`);
+const { buildWesternSite, WEST_SITE_NAMES, WEST_SITE_SPECS } = await import(
+  `${R}src/scene/western.js`
+);
 const { archVoussoirs } = await import(`${R}src/scene/western-parts/kit.js`);
 
 const BUG = !!process.argv.includes('--bug');
@@ -75,6 +77,18 @@ const BUG = !!process.argv.includes('--bug');
  *   · `fountain.js` → 喷泉拱：13
  */
 const ARCH_COUNTS = [7, 9, 13];
+
+/**
+ * 各西洋楼**主楼正面朝向**（考据要求）—— 「正面」= 建筑局部 +Z。
+ *
+ * ⚠ 依据 `data/research/architecture-notes.md` 第三节「西洋楼考据」：
+ *   · 海晏堂：「前楼一层…正面十一间，深一间，**正门向西**」
+ *   · 远瀛观：「主楼五楹，二十五间」（正面朝景区中轴 ⇒ 由坐标决定，此处不列）
+ * ⚠ 只列**考据明确写了方向**的；没写的不猜（⇒ 跳过该条判据）。
+ */
+const WEST_FACING = {
+  海晏堂: 'west',
+};
 
 /** 屋面桶（这些是"盖子"，不算穿出） */
 const ROOF_BUCKETS = new Set(['tile', 'tilePlain']);
@@ -207,6 +221,50 @@ function findRoofProtrusions(roofMeshes, structMeshes) {
   }
   for (const p of roofProbe) p.material.dispose();
   return out;
+}
+
+/* ------------------------------------------------------------------ OBB */
+
+/** 角度归一到 [0, π) */
+function normalizeAngle(a) {
+  let x = a % Math.PI;
+  if (x < 0) x += Math.PI;
+  return x;
+}
+
+/**
+ * 两个 OBB（主坐标）的**交叠面积**（用分离轴定理 SAT）。
+ * @returns {null|{area:number}} 不交叠返回 null
+ */
+function obbOverlap(a, b) {
+  const axes = [];
+  for (const o of [a, b]) {
+    const c = Math.cos(o.rot);
+    const s = Math.sin(o.rot);
+    axes.push([c, -s]);
+    axes.push([s, c]);
+  }
+  const center = (o) => {
+    const cx = o.corners.reduce((t, p) => t + p[0], 0) / 4;
+    const cz = o.corners.reduce((t, p) => t + p[1], 0) / 4;
+    return [cx, cz];
+  };
+  const ca = center(a);
+  const cb = center(b);
+  const proj = (o, c, ax) => {
+    const vals = o.corners.map((p) => p[0] * ax[0] + p[1] * ax[1]);
+    const cProj = c[0] * ax[0] + c[1] * ax[1];
+    return [Math.min(...vals) - cProj, Math.max(...vals) - cProj];
+  };
+  let minOverlap = Infinity;
+  for (const ax of axes) {
+    const [a0, a1] = proj(a, ca, ax);
+    const [b0, b1] = proj(b, cb, ax);
+    const o = Math.min(a1, b1) - Math.max(a0, b0);
+    if (o <= 0) return null; // 分离轴 ⇒ 不交叠
+    minOverlap = Math.min(minOverlap, o);
+  }
+  return { area: minOverlap * minOverlap };
 }
 
 /* ------------------------------------------------------------------ 券石 */
@@ -342,7 +400,81 @@ for (const name of WEST_SITE_NAMES) {
     }
   }
 
-  /* ---- ③ NaN ---- */
+  /* ---- ③ 海晏堂：前后楼的占地不得交叠 + 长轴必须垂直 ---- */
+  {
+    const fp = g.userData?.footprints;
+    if (fp && fp.front && fp.back) {
+      // ① 两楼占地不得交叠（正确形制：L 形相接）
+      const hit = obbOverlap(fp.front, fp.back);
+      if (hit) {
+        fail(
+          `海晏堂：前楼与后楼占地**交叠 ${hit.area.toFixed(1)} m²**` +
+            `（正确形制是 L 形相接：前楼面阔南北向、后楼东西向）` +
+            `⇒ 前楼的窗洞里会直接看到后楼山墙端的券石环`
+        );
+      }
+      // ② 两楼长轴必须垂直
+      const d = Math.abs(normalizeAngle(fp.front.rot - fp.back.rot));
+      if (Math.abs(d - Math.PI / 2) > 0.09) {
+        fail(
+          `海晏堂：前楼与后楼长轴夹角 ${((d * 180) / Math.PI).toFixed(1)}°，` +
+            `应接近 90°（前楼面阔南北向、后楼「东西长八丈五尺五寸」）`
+        );
+      }
+      if (!hit && Math.abs(d - Math.PI / 2) <= 0.09) {
+        pass('海晏堂：前楼与后楼 L 形相接（不交叠、长轴垂直）');
+      }
+    }
+  }
+
+  /* ---- ④ 主楼朝向必须符合考据（西洋楼） ----
+   *
+   * ⚠ 2026-12-02：海晏堂前楼被**多转了 90°**（`rotY - π/2`），
+   *   而代码注释写的是「长立面朝西，故再转 -90°」——
+   *   **推理是反的**：`rotY` 已经让「正面（局部 +Z）」指向西，
+   *   而**长立面**垂直于**面阔轴**（局部 X）；
+   *   局部 X 在 `rotY` 系里本来就是南北向 ⇒ **不需要再转**；
+   *   转了之后：面阔轴变东西向、长立面朝**南**
+   *   ⇒ 与考据「前楼…正面十一间…**正门向西**」矛盾
+   *   ⇒ 且前楼与后楼（东西向长楼）在平面上**垂直交叠**
+   *      ⇒ 渲染实测：前楼的窗洞里直接看到后楼山墙端的券石环。
+   *
+   * ⇒ 判据：**主楼的「正面方向」必须落在该景考据指定的方向上**。
+   *   基准 = `SCENE_PROGRAM` 里该处的 `facings`（若没写则跳过），
+   *   方向用**景区局部**表达（`west` / `east` / `south` / `north`）。
+   */
+  {
+    const facing = WEST_FACING[name];
+    if (facing) {
+      // ⚠ 必须用**建筑自己的 rotY**（各处的 rotY 定义不同：
+      //   海晏堂指向**方外观**、谐奇趣等指向**景区中轴锚点**）
+      //   ⇒ 不能一律用「指向 anchor」重算，否则基准就错了。
+      const spec = WEST_SITE_SPECS.find((sp) => sp.name === name);
+      const ctx = {
+        anchor: sceneData.westAnchor,
+        byName: new Map((sceneData.westBuildings || []).map((w) => [w.name, w])),
+        heightAt: () => 0,
+        faceTo: (bx, bz, tx, tz) => Math.atan2(tx - bx, tz - bz),
+      };
+      const placed = spec ? spec.locate(ctx) : null;
+      if (placed) {
+        // 「正面」= 局部 +Z ⇒ 主方向 (sin(rotY), cos(rotY))
+        const rotY = placed.rotY;
+        const fx = Math.sin(rotY);
+        const fz = Math.cos(rotY);
+        // 世界 X 东、Z 南 ⇒ 正面主要朝东/西/南/北
+        const dir =
+          Math.abs(fx) > Math.abs(fz) ? (fx > 0 ? 'east' : 'west') : fz > 0 ? 'south' : 'north';
+        if (dir !== facing) {
+          fail(`${name}：正面朝${dir}，但考据要求朝${facing}`);
+        } else {
+          pass(`${name}：正面朝${facing}（合考据）`);
+        }
+      }
+    }
+  }
+
+  /* ---- ⑤ NaN ---- */
   let nan = 0;
   for (const list of byBucket.values()) {
     for (const m of list) {
