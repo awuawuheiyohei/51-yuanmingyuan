@@ -164,19 +164,48 @@ export function buildFangWaiGuan(c, opts) {
     col.translate(px, 1.5, pz);
     c.add('wood', col);
     // 廊枋
+    //
+    // ⚠⚠ **必须「先转后移」**（2026-12-03 修）：
+    //   原来写的是 `boxAt(..., px*0.72, 3.1, ...)` **再** `beam.rotateY(-a)`
+    //   —— `boxAt` 内部已经 `translate`（kit.js:209）⇒ 几何原点已在亭心，
+    //   此时的 `rotateY` 是**绕世界原点**转，不是绕自身中心转
+    //   ⇒ 廊枋被甩到十几米外（实测离景心 22.2m，而它本该在 ~10m 的环上）
+    //   ⇒ 俯视可见 4~6 根**孤立的长条**散落在院子里。
     if (i % 2 === 0) {
-      const beam = boxAt(corR * 0.55, 0.24, 0.2, px * 0.72, 3.1, pz * 0.72 + (bambooZ * 0.28));
-      beam.rotateY(-a);
+      const beam = box(corR * 0.55, 0.24, 0.2); // 中心在原点
+      beam.rotateY(-a); // 绕自身中心转向（长边沿圆周切向）
+      // ⚠ 位置：**柱位**（半径 corR），不再乘 0.72 缩到柱圈内
+      //   —— 枋缩在柱圈内 ⇒ **它不搭在柱上**（实测离最近的柱 18.2 m，
+      //      因为它既在圈内、又没跟任何一根柱对上）⇒ 悬空的挑梁。
+      beam.translate(px, 3.1, pz);
       c.add('wood', beam);
     }
   }
   // 游廊屋面（湘妃竹色 → 用木色近似）
-  const corRoof = cyl(0.6, corR + 1.0, 0.5, 16);
+  //
+  // ⚠⚠ **原来是 `cyl(0.6, corR+1.0, 0.5, 16)`** —— 底半径 8m 的**实心锥台**
+  //   ⇒ 俯视是一整个**直径 16m 的圆盘**，把五竹亭和环形游廊全盖住，
+  //      近景读作「一个大盘子扣在院子里」。
+  // ⇒ 改成**环形窄带**（Lathe 的闭合剖面 ⇒ 绕 Y 轴成环）：
+  //   内沿 corR-1.0（贴着亭子）、外沿 corR+1.0（出檐 1m），
+  //   外沿高 0.5m（单坡向外排水）⇒ 中间**留空露出亭顶** ✓
+  const corRoof = new THREE.LatheGeometry(
+    [
+      [corR - 1.0, 0.0],
+      [corR + 1.0, 0.5],
+      [corR + 1.0, 0.42],
+      [corR - 1.0, -0.08],
+    ].map(([r, y]) => new THREE.Vector2(r, y)),
+    24
+  );
+  corRoof.computeVertexNormals();
   corRoof.translate(0, 3.35, bambooZ);
   c.add('wood', corRoof);
-  const corRoof2 = cyl(0.2, corR * 0.55, 1.5, 16);
-  corRoof2.translate(0, 4.3, bambooZ);
-  c.add('wood', corRoof2);
+  // ⚠⚠ **2026-12-03 删掉 `corRoof2`**：
+  //   它是亭子的第二个顶盖（底半径 corR*0.55 = 3.85，高 1.5，y 4.3~5.8），
+  //   与下面的 `pavRoof`（底半径 4.3，y 3.9~6.4）**完全重叠**
+  //   ⇒ 俯视看到亭顶是「两层盖子交错」的破碎形状。
+  //   亭顶只需一个 ⇒ 保留 `pavRoof`（Lathe 曲面，有起翘感，且底沿正好接亭身）。
 
   // 五竹亭（亭瓦柱窗皆为湘妃竹色）
   const pav2 = octagonalPavilion({ radius: 3.6, postH: 3.0, roof: false });
@@ -200,8 +229,10 @@ export function buildFangWaiGuan(c, opts) {
   for (let i = 0; i < 8; i++) {
     const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
     for (let k = 0; k < 3; k++) {
-      const bead = boxAt(0.22, 0.22, 0.12, Math.cos(a) * 3.2, 1.6 + k * 0.6, bambooZ + Math.sin(a) * 3.2);
+      // ⚠ 同上：**先转后移**（boxAt 自带位移 ⇒ 之后 rotate 绕世界原点）
+      const bead = box(0.22, 0.22, 0.12);
       bead.rotateY(-a);
+      bead.translate(Math.cos(a) * 3.2, 1.6 + k * 0.6, bambooZ + Math.sin(a) * 3.2);
       c.add(beadColors[(i + k) % beadColors.length], bead);
     }
   }

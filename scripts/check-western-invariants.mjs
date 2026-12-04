@@ -90,6 +90,15 @@ const WEST_FACING = {
   海晏堂: 'west',
 };
 
+/**
+ * 木梁到最近木柱的最大水平距离（米）。
+ *
+ * ⚠ 基准 = 「梁**搭在**柱上」⇒ 参照物是**柱**，不是景心、不是地面。
+ * ⚠ 6m 是从「甩飞的廊枋离柱 12m」与「正常跨距 ≤ 5m」之间取的中间值；
+ *   若某处误报，说明该处的梁本就不搭在柱上（另作考据），要按处放宽。
+ */
+const BEAM_ON_POST_MAX = 6.0;
+
 /** 屋面桶（这些是"盖子"，不算穿出） */
 const ROOF_BUCKETS = new Set(['tile', 'tilePlain']);
 /** 脊/宝顶也是屋面的一部分 */
@@ -400,7 +409,67 @@ for (const name of WEST_SITE_NAMES) {
     }
   }
 
-  /* ---- ③ 海晏堂：前后楼的占地不得交叠 + 长轴必须垂直 ---- */
+  /* ---- ③ 木构的「梁必须搭在柱上」 ----
+   *
+   * ⚠ 2026-12-03：方外观五竹亭的**廊枋**被甩飞到十几米外（离景心 22.2m，
+   *   而它本该在 ~10m 的环上）⇒ 俯视可见 4~6 根**孤立长条**散落院子里。
+   *   根因：`boxAt(w,h,d,x,y,z)` **内部已经 translate**（kit.js:209），
+   *   之后再 `rotateY(-a)` 变成**绕世界原点**转，不是绕自身中心转。
+   *
+   * ⇒ 判据：wood 桶里**扁长的梁/枋**，其中心到**最近的细高柱**的水平距离
+   *   必须 ≤ `BEAM_ON_POST_MAX`（米）。
+   *   ⚠ 基准 = 「梁**搭在**柱上」⇒ 距离基准是**柱**，不是景心/地面。
+   */
+  {
+    const woodMeshes = byBucket.get('wood') || [];
+    const posts = [];
+    const beams = [];
+    for (const m of woodMeshes) {
+      const pos = m.geometry.attributes.position;
+      for (const p of splitParts(m)) {
+        const dx = p.max[0] - p.min[0];
+        const dy = p.max[1] - p.min[1];
+        const dz = p.max[2] - p.min[2];
+        const horiz = Math.max(dx, dz);
+        const cx = (p.min[0] + p.max[0]) / 2;
+        const cz = (p.min[2] + p.max[2]) / 2;
+        if (horiz < 0.6 && dy > 2.0) posts.push([cx, cz]); // 细高 = 柱
+        // 「梁」= **短而直的条**：水平投影长宽比 > 3，且**长度 ≤ 6m**（柱距量级）
+        //
+        // ⚠⚠ 两个过滤条件缺一不可：
+        //   ① 长宽比 > 3：环形屋面（游廊顶）是**各向都大**的盘，
+        //      只按「扁长」判定会把整个环当成一根梁 ⇒ 误报。
+        //   ② 长度 ≤ 6m：**抄手游廊的屋面**是 15.9m 的长条，搭在**主楼**的柱上，
+        //      不搭在五竹亭的柱上 ⇒ 不该用五竹亭的柱当基准 ⇒ 误报。
+        //      （实测它离最近的五竹亭柱 18.2m ⇒ 把它排掉）
+        else if (horiz > 1.5 && horiz <= 6.0 && dy < 0.6) {
+          const minH = Math.min(dx, dz);
+          if (minH > 1e-6 && horiz / minH > 3) beams.push([cx, cz, dx, dy, dz]);
+        }
+      }
+    }
+    if (posts.length && beams.length) {
+      let worst = null;
+      for (const b of beams) {
+        let best = Infinity;
+        for (const q of posts) {
+          const d = Math.hypot(b[0] - q[0], b[1] - q[1]);
+          if (d < best) best = d;
+        }
+        if (!worst || best > worst.d) worst = { d: best, b };
+      }
+      if (worst && worst.d > BEAM_ON_POST_MAX) {
+        fail(
+          `${name}：有木梁**没搭在柱上**（离最近的柱 ${worst.d.toFixed(1)} m > ${BEAM_ON_POST_MAX} m）` +
+            `⇒ 多半是「boxAt 之后再 rotate」被绕世界原点甩飞`
+        );
+      } else {
+        pass(`${name}：木梁都搭在柱上（最远 ${worst ? worst.d.toFixed(1) : 0} m）`);
+      }
+    }
+  }
+
+  /* ---- ④ 海晏堂：前后楼的占地不得交叠 + 长轴必须垂直 ---- */
   {
     const fp = g.userData?.footprints;
     if (fp && fp.front && fp.back) {
@@ -474,7 +543,7 @@ for (const name of WEST_SITE_NAMES) {
     }
   }
 
-  /* ---- ⑤ NaN ---- */
+  /* ---- ⑥ NaN ---- */
   let nan = 0;
   for (const list of byBucket.values()) {
     for (const m of list) {
